@@ -8,8 +8,13 @@
 # answers "Mxx ok....\r\n". Bad or unknown input gets no answer at all.
 # Only the commands in ALLOWED are ever sent: M17 enters the dryer
 # bootloader, M18 overrides the vents, M20 is a factory reset.
-import fcntl, logging, os, queue, re, select, signal, subprocess, termios
-import threading, time
+#
+# Sync: the dryer knows no materials. The stock screen (firmwareExe) keeps
+# a material per chamber and fills in that material's recommended drying
+# temperature and time from its own table. VDS_SYNC sets that chamber
+# material from the tools mapped to the chamber. It never starts drying.
+import fcntl, hashlib, logging, os, queue, re, select, signal, struct
+import subprocess, termios, threading, time
 
 ALLOWED = ('M10', 'M11', 'M13', 'M14', 'M16')
 SAVING = ('M10', 'M13')          # dryer writes EEPROM before replying (~220 ms)
@@ -26,23 +31,22 @@ AUTO_INTERVAL = 5.               # seconds between material checks
 AUTO_STABLE = 3                  # equal samples before a change counts
 SPOOLS_PER_CHAMBER = 2
 MAP_VARIABLE = 'vds_tool_chambers'   # save_variables: "1:A,2:A,3:B"
+AUTO_VARIABLE = 'vds_auto_sync'      # save_variables: 0 / 1
 BUSY_HOLD = 60.                  # seconds after the toolhead was busy
 SILENT_BACKOFF = 300.            # shared port: wait after the dryer went quiet
 
-# Material -> (deg C, minutes). Override with preset_<material>: temp, minutes
-DEFAULT_PRESETS = {
-    'PLA': (50, 240), 'PLA-CF': (50, 240), 'SILK': (50, 240),
-    'PETG': (65, 240), 'PETG-CF': (65, 240), 'PET-CF': (70, 360),
-    'ABS': (80, 240), 'ASA': (80, 240), 'HIPS': (65, 240),
-    'PA-CF': (85, 480), 'S-PAHT': (85, 480), 'PVA': (50, 480),
-    'TPU-90A': (55, 360), 'TPU-95A': (55, 360), 'TPU-64D': (55, 360),
-}
+# Stock screen (Creator 5 Pro firmware 2.0.2) chamber material
+STOCK_CONFIG = '/usr/data/firmwareRes/config/'
+TABLE_FILE = 'filament_drying.conf'   # NAME=temp,minutes,max_temp
+DEVICE_FILE = 'device_config.conf'    # [FILAMENT] A=NAME B=NAME
+SCREEN_MD5 = 'd78e3568072367128e1c3d1048d52c64'   # firmwareExe 2.0.2
+SCREEN_MATERIAL = {'A': 0x1422230, 'B': 0x1422248}  # std::string in its RAM
 
 M14_RE = re.compile(r'^M14 ok\.\s+\d+\s+A:([\d ]+?)\s+B:([\d ]+?)\s*$')
 M16_RE = re.compile(r'^M16 ok\.\s+(\S+)')
 
 
-def check_preset(temp, minutes):
+def check_limits(temp, minutes):
     if not TEMP_MIN <= temp <= TEMP_MAX:
         raise ValueError("temperature %d outside %d..%d"
                          % (temp, TEMP_MIN, TEMP_MAX))
@@ -52,7 +56,7 @@ def check_preset(temp, minutes):
 
 
 def cmd_start(chamber, temp, minutes):
-    check_preset(temp, minutes)
+    check_limits(temp, minutes)
     return "M10 C%d L%d S%d" % (chamber, temp, minutes)
 
 
@@ -80,18 +84,122 @@ def parse_m14(line):
     return result
 
 
-def choose_preset(materials, presets):
-    # Several spools share a chamber: dry at the lowest temperature so
-    # nothing softens; use that material's time. Any material without a
-    # preset makes the choice unsafe, so nothing is chosen.
-    unknown = [m for m in materials if m not in presets]
+def load_table(path):
+    # Parsed and clamped as firmwareExe does when it boots
+    table = {}
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            name, _, values = line.partition('=')
+            values = values.split(',')
+            try:
+                temp, minutes = int(values[0]), int(values[1])
+            except (ValueError, IndexError):
+                continue
+            if len(values) == 3:
+                table[name.strip()] = (min(max(temp, 50), 85),
+                                       min(max(minutes, 60), 2880))
+    return table
+
+
+def choose_material(materials, table):
+    # Spools sharing a chamber: the lowest drying temperature wins so that
+    # nothing softens; on a tie, the longer time. Names match the stock
+    # table ignoring case. Any name not in the table: no choice.
+    names = {n.upper(): n for n in table}
+    unknown = [m for m in materials if m.upper() not in names]
     if unknown or not materials:
         return None, unknown
-    return min(presets[m] for m in materials), []
+    return min((names[m.upper()] for m in materials),
+               key=lambda n: (table[n][0], -table[n][1])), []
+
+
+def write_device_config(path, plan):
+    # Same file firmwareExe reads at boot. tmp + rename, as it does, but
+    # with a tmp name of our own: its save may be frozen half way.
+    with open(path, encoding='utf-8') as f:
+        lines = f.read().splitlines()
+    out, section, todo = [], None, dict(plan)
+    for line in lines:
+        s = line.strip()
+        if s.startswith('[') and s.endswith(']'):
+            if section == 'FILAMENT':
+                out += ['%s=%s' % i for i in sorted(todo.items())]
+                todo = {}
+            section = s[1:-1]
+        elif section == 'FILAMENT' and s.partition('=')[0].strip() in plan:
+            chamber = s.partition('=')[0].strip()
+            if chamber not in todo:
+                continue                             # duplicate key
+            line = '%s=%s' % (chamber, todo.pop(chamber))
+        out.append(line)
+    if todo:
+        if section != 'FILAMENT':
+            out += ['', '[FILAMENT]']
+        out += ['%s=%s' % i for i in sorted(todo.items())]
+    tmp = path + '.vds_sync.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(out) + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, path)
+    fd = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_screen_materials(mem_path, plan):
+    # firmwareExe must be stopped. Its chamber material is a std::string
+    # with the text inline (at most 15 characters): text, NUL, length.
+    # Every chamber is checked before anything is written.
+    with open(mem_path, 'r+b', buffering=0) as mem:
+        for chamber, name in plan.items():
+            addr = SCREEN_MATERIAL[chamber]
+            mem.seek(addr)
+            ptr, length = struct.unpack('<II', mem.read(8))
+            if ptr != addr + 8 or length > 15 or len(name.encode('ascii')) > 15:
+                raise ValueError("unexpected stock screen memory layout")
+        for chamber, name in plan.items():
+            addr = SCREEN_MATERIAL[chamber]
+            mem.seek(addr + 8)
+            mem.write(name.encode('ascii') + b'\0')
+            mem.seek(addr + 4)
+            mem.write(struct.pack('<I', len(name)))
+
+
+def screen_build_ok(pid):
+    md5 = hashlib.md5()
+    with open('/proc/%d/exe' % (pid,), 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            md5.update(chunk)
+    return md5.hexdigest() == SCREEN_MD5
+
+
+def wait_stopped(pid, timeout=1.):
+    # SIGSTOP is asynchronous: wait until every thread has stopped
+    deadline = time.monotonic() + timeout
+    while True:
+        states = []
+        for task in os.listdir('/proc/%d/task' % (pid,)):
+            with open('/proc/%d/task/%s/stat' % (pid, task)) as f:
+                states.append(f.read().rpartition(')')[2].split()[0])
+        if states and all(s in 'Tt' for s in states):
+            return
+        if time.monotonic() > deadline:
+            raise OSError("stock screen did not stop")
+        time.sleep(0.01)
 
 
 def firmware_pid():
-    for pid in os.listdir('/proc'):
+    try:
+        pids = os.listdir('/proc')
+    except OSError:
+        return None
+    for pid in pids:
         if not pid.isdigit():
             continue
         try:
@@ -118,6 +226,7 @@ class VdsLink:
         self.on_status = on_status       # called from the worker thread
         self.find_owner = find_owner or (lambda: None)  # firmwareExe pid
         self.signal = os.kill
+        self.wait_stopped = wait_stopped
         self.may_freeze = may_freeze or (lambda: True)  # False while busy
         self.guard = None                # resumes firmwareExe if we die
         self.push_back_ok = True
@@ -147,6 +256,38 @@ class VdsLink:
         if line.split()[0] not in ALLOWED:
             raise ValueError("command not allowed: %s" % (line,))
         self.requests.put((line, done))
+
+    def request_frozen(self, fn, done, prepare=None):
+        # In the worker: prepare(pid) first, then fn(pid) with firmwareExe
+        # stopped (pid None when it is not running). done(('ran', error or
+        # None)) when it ran or was refused; done(None) when the request was
+        # dropped (link reset) and nothing ran.
+        self.requests.put((fn, done, prepare))
+
+    def _frozen_call(self, fn, done, prepare=None):
+        owner, frozen, result = self.owner, False, None
+        try:
+            if prepare is not None:
+                result = prepare(owner)
+                if result:
+                    return 'ok'
+            if owner is not None:
+                if not self.may_freeze():
+                    result = 'printer busy'
+                    return 'busy'
+                self.signal(owner, signal.SIGSTOP)
+                frozen = True
+                self.wait_stopped(owner)
+            result = fn(owner)
+            return 'ok'
+        except Exception as e:
+            logging.exception("vds_sync: stock screen update failed")
+            result = str(e) or e.__class__.__name__
+            return 'ok'
+        finally:
+            if frozen:
+                self._resume(owner)
+            done(('ran', result))
 
     def _resume(self, pid):
         if pid is not None:
@@ -366,7 +507,10 @@ class VdsLink:
                 continue
             result = 'error'
             try:
-                result = self._exchange(item[0] if item else None, done)
+                if item and callable(item[0]):
+                    result = self._frozen_call(*item)
+                else:
+                    result = self._exchange(item[0] if item else None, done)
             except Exception:
                 logging.exception("vds_sync: serial error on %s", self.port)
                 self._close()
@@ -395,18 +539,13 @@ class VdsSync:
         poll = config.getfloat('poll_interval', 2., minval=0.5, maxval=60.)
         shared = config.getfloat('shared_poll_interval', 30., minval=10.,
                                  maxval=600.)
+        # default; VDS_AUTO_SYNC changes it and is saved in save_variables
         self.auto_sync = config.getboolean('auto_sync', False)
         # Which spool sits in which chamber is only known to the user:
-        # set with VDS_MAP, saved in save_variables. Unmapped = not dried.
+        # set with VDS_MAP, saved in save_variables. Unmapped = not synced.
         self.tool_map = {}
-        self.presets = dict(DEFAULT_PRESETS)
-        for opt in config.get_prefix_options('preset_'):
-            try:
-                temp, minutes = [int(v) for v in config.get(opt).split(',')]
-                check_preset(temp, minutes)
-            except ValueError as e:
-                raise config.error("vds_sync: %s: %s" % (opt, e))
-            self.presets[opt[len('preset_'):].upper()] = (temp, minutes)
+        self.synced = {'A': '', 'B': ''}     # material last set by a sync
+        self.screen_checked = None           # (pid, build ok)
         find = firmware_pid if self.port == STOCK_PORT else None
         self.link = VdsLink(self.port, poll, self._worker_status, find,
                             shared, lambda: not self._busy())
@@ -417,7 +556,6 @@ class VdsSync:
         self.busy_until = time.monotonic() + 10.   # let the boot settle
         self.seen = [None, None]          # last accepted material set
         self.candidate = [None, None]     # (set, count) while debouncing
-        self.pending = [None, None]       # (line, deadline) of an auto start
         self.printer.register_event_handler("klippy:ready", self._ready)
         self.printer.register_event_handler("klippy:shutdown",
                                             self._shutdown)
@@ -459,6 +597,9 @@ class VdsSync:
             tool, _, chamber = item.partition(':')
             if tool.isdigit() and chamber in ('A', 'B'):
                 self.tool_map[int(tool)] = chamber
+        auto = sv.allVariables.get(AUTO_VARIABLE) if sv is not None else None
+        if str(auto) in ('0', '1'):
+            self.auto_sync = auto in (1, '1')
         self.link.start()
         self.reactor.register_timer(self._auto_timer, self.reactor.NOW)
 
@@ -541,22 +682,16 @@ class VdsSync:
         return eventtime + AUTO_INTERVAL
 
     def _auto_check(self, eventtime):
+        # Once per material change of a chamber's tools (a filament load,
+        # a material edit, VDS_MAP), when the printer is idle. A choice made
+        # on the stock screen afterwards is left alone.
         if self.chambers is None or (self.link.owner is not None
                                      and self._busy()):
             return                  # material changes are handled later
-        for idx in (0, 1):
-            pending = self.pending[idx]
-            if pending is not None:
-                ch = self.chambers[idx]
-                if (ch['state'], ch['mode']) == ('running', 'timed'):
-                    self.pending[idx] = None
-                elif eventtime > pending[1]:
-                    self.pending[idx] = None
-                    self._notify("auto sync %s did not start chamber %s"
-                                 % (pending[0], 'AB'[idx]))
         materials = self._materials(eventtime)
         if materials is None:
             return
+        changed = []
         for idx in (0, 1):
             new = materials[idx]
             if self.seen[idx] is None:
@@ -572,25 +707,87 @@ class VdsSync:
             if count < AUTO_STABLE:
                 continue
             self.seen[idx], self.candidate[idx] = new, None
-            if not self.auto_sync:
-                continue
+            if self.auto_sync and new:
+                changed.append(idx)
+        if changed:
+            done, errors = self._sync(changed, materials)
+            for line in done + errors:
+                self._notify("auto sync: " + line)
+
+    def _sync(self, idxs, materials):
+        """Set each chamber's material on the stock screen. Returns
+        (lines for changed chambers, errors)."""
+        try:
+            table = load_table(STOCK_CONFIG + TABLE_FILE)
+        except OSError as e:
+            return [], ["no stock screen material table (%s)" % (e,)]
+        # the stock screen may have started a chamber since the last poll
+        status = parse_m14(self._send('M14'))
+        if status is None:
+            return [], ["no status from the dryer, nothing changed"]
+        self.chambers = status
+        plan, done, errors = {}, [], []
+        for idx in idxs:
             name = 'AB'[idx]
-            if not new:
-                continue                    # no tools mapped to this chamber
-            if self.chambers[idx]['state'] != 'idle':
-                self._notify("chamber %s material is now %s while drying; "
-                             "run VDS_SYNC CHAMBER=%s to re-sync"
-                             % (name, new, name))
-                continue
-            preset, unknown = choose_preset(new, self.presets)
-            if preset is None:
-                self._notify("chamber %s: no preset for %s, not drying"
-                             % (name, unknown or 'empty chamber'))
-                continue
-            line = cmd_start(idx, preset[0], preset[1])
-            self.pending[idx] = (line, eventtime + 10.)
-            self._notify("auto sync chamber %s %s: %s" % (name, new, line))
-            self.link.request(line, lambda reply: None)
+            if not self._tools(name):
+                errors.append("chamber %s: no tools mapped (VDS_MAP)" % (name,))
+            elif status[idx]['state'] != 'idle':
+                errors.append("chamber %s: drying, not changed; run VDS_SYNC "
+                              "CHAMBER=%s when it is done" % (name, name))
+            else:
+                material, unknown = choose_material(materials[idx], table)
+                if material is None:
+                    errors.append("chamber %s: %s not in the stock material "
+                                  "table, not changed"
+                                  % (name, ', '.join(unknown) or 'no material'))
+                else:
+                    plan[name] = material
+                    done.append("chamber %s: %s -> %s (%d C, %d h)"
+                                % (name, ', '.join(materials[idx]), material,
+                                   table[material][0],
+                                   table[material][1] // 60))
+        if plan:
+            error = self._run_frozen(lambda pid: self._apply(pid, plan))
+            if error:
+                return [], errors + ["chambers %s not changed: %s"
+                                     % (', '.join(sorted(plan)), error)]
+            self.synced.update(plan)
+        return done, errors
+
+    def _run_frozen(self, fn):
+        completion = self.reactor.completion()
+        def done(result):
+            self.reactor.register_async_callback(
+                lambda e: completion.complete(result))
+        self.link.request_frozen(fn, done, self._check_screen)
+        reply = completion.wait(self.reactor.monotonic() + 5.)
+        if reply is None:
+            return 'dryer link not ready'
+        return reply[1]
+
+    def _check_screen(self, pid):
+        # Worker thread, before freezing: only the analysed build is written
+        if pid is None:
+            if self.port != STOCK_PORT and firmware_pid() is not None:
+                return "stock screen is running but not sharing %s" % (
+                    self.port,)
+            return None
+        if self.screen_checked is None or self.screen_checked[0] != pid:
+            self.screen_checked = (pid, screen_build_ok(pid))
+        if not self.screen_checked[1]:
+            return "stock screen is not firmware 2.0.2"
+        return None
+
+    def _apply(self, pid, plan):
+        # Worker thread, firmwareExe stopped (or not running)
+        device = STOCK_CONFIG + DEVICE_FILE
+        if not os.path.exists(device):
+            return ("%s missing: pick a material once on the dryer screen"
+                    % (device,))
+        if pid is not None:
+            write_screen_materials('/proc/%d/mem' % (pid,), plan)
+        write_device_config(device, plan)
+        return None
 
     def _notify(self, msg):
         logging.info("vds_sync: %s", msg)
@@ -646,37 +843,28 @@ class VdsSync:
             raise gcmd.error("vds_sync: dryer did not answer M13")
         gcmd.respond_info("VDS: %s" % (line,))
 
-    cmd_VDS_SYNC_help = "Start drying from the chamber materials: [CHAMBER=A|B|BOTH]"
+    cmd_VDS_SYNC_help = ("Set the dryer screen's chamber material from the "
+                         "mapped tools (does not start drying): "
+                         "[CHAMBER=A|B|BOTH]")
     def cmd_VDS_SYNC(self, gcmd):
         self._check_link(gcmd)
         materials = self._materials(self.reactor.monotonic())
         if materials is None:
             raise gcmd.error("vds_sync: no material data from zmod_color")
-        chamber = self._chamber(gcmd) if gcmd.get('CHAMBER', None) else 2
-        errors = []
-        for idx in ((0, 1) if chamber == 2 else (chamber,)):
-            name = 'AB'[idx]
-            if not self._tools(name):
-                errors.append("chamber %s: no tools mapped (VDS_MAP)" % (name,))
-                continue
-            preset, unknown = choose_preset(materials[idx], self.presets)
-            if preset is None:
-                errors.append("chamber %s: no preset for %s"
-                              % (name, unknown or 'empty chamber'))
-                continue
-            error = self._start(idx, preset[0], preset[1])
-            if error:
-                errors.append(error)
-            else:
-                gcmd.respond_info("VDS: chamber %s %s: %d C %d min"
-                                  % (name, materials[idx], preset[0],
-                                     preset[1]))
+        if gcmd.get('CHAMBER', None):
+            chamber = self._chamber(gcmd)
+            idxs = (0, 1) if chamber == 2 else (chamber,)
+        else:                               # every chamber with tools
+            idxs = [i for i in (0, 1) if self._tools('AB'[i])] or (0, 1)
+        done, errors = self._sync(idxs, materials)
+        if done:
+            gcmd.respond_info("VDS: " + "\nVDS: ".join(done))
         if errors:
             raise gcmd.error("vds_sync: " + "; ".join(errors))
 
     cmd_VDS_MAP_help = "Spool location: TOOL=1.. CHAMBER=A|B|NONE (no args: dialog)"
     def cmd_VDS_MAP(self, gcmd):
-        tool = gcmd.get_int('TOOL', None, minval=1)
+        tool = gcmd.get_int('TOOL', None, minval=1, maxval=16)
         if tool is None:
             return self._map_dialog(gcmd)
         chamber = gcmd.get('CHAMBER').upper()
@@ -720,15 +908,26 @@ class VdsSync:
                                               '2E7D32' if chamber == current
                                               else '616161'))
             out.append("action:prompt_button_group_end")
+        out.append("action:prompt_footer_button Auto sync %s|VDS_AUTO_SYNC "
+                   "ENABLE=%d DIALOG=1|%s"
+                   % (('on', 0, '2E7D32') if self.auto_sync
+                      else ('off', 1, '616161')))
         out.append("action:prompt_footer_button Close|"
                    "RESPOND TYPE=command MSG=action:prompt_end")
         out.append("action:prompt_show")
         for line in out:
             gcmd.respond_raw("// " + line)
 
-    cmd_VDS_AUTO_SYNC_help = "Dry when a chamber's materials change: ENABLE=0|1"
+    cmd_VDS_AUTO_SYNC_help = ("Sync a chamber's material when its tools' "
+                              "materials change: ENABLE=0|1")
     def cmd_VDS_AUTO_SYNC(self, gcmd):
-        self.auto_sync = bool(gcmd.get_int('ENABLE', minval=0, maxval=1))
+        enable = gcmd.get_int('ENABLE', minval=0, maxval=1)
+        self.auto_sync = bool(enable)
+        if self.printer.lookup_object('save_variables', None) is not None:
+            self.gcode.run_script_from_command(
+                "SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (AUTO_VARIABLE, enable))
+        if gcmd.get_int('DIALOG', 0):
+            return self._map_dialog(gcmd)
         gcmd.respond_info("VDS: auto sync %s"
                           % ('on' if self.auto_sync else 'off'))
 
@@ -741,6 +940,7 @@ class VdsSync:
                 'version': self.link.version or '',
                 'auto_sync': self.auto_sync,
                 'tools_a': self._tools('A'), 'tools_b': self._tools('B'),
+                'material_a': self.synced['A'], 'material_b': self.synced['B'],
                 'chamber_a': chambers[0], 'chamber_b': chambers[1]}
 
 

@@ -1,10 +1,42 @@
 # Run: python3 -m unittest discover -s tests   (no Klipper or hardware needed)
-import os, select, sys, threading, time, unittest
+import os, select, struct, sys, tempfile, threading, time, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.dirname(__file__))
 import vds_sync
 from fake_vds import FakeVds
+
+TABLE = """# comment
+PLA=45,480,55
+PETG=65,480,75
+ABS=80,720,85
+PVA-LOW=50,720,85
+BROKEN=80,720
+Other=50,480,85
+"""
+DEVICE = """[DEVICE]
+serial_num=TEST
+
+[WORK_MINUTES]
+total_a=12
+
+[FILAMENT]
+A=PLA
+B=PLA
+"""
+
+
+def write_stock_config(d):
+    for name, text in ((vds_sync.TABLE_FILE, TABLE),
+                       (vds_sync.DEVICE_FILE, DEVICE)):
+        with open(os.path.join(d, name), 'w') as f:
+            f.write(text)
+
+
+def device_materials(d):
+    text = open(os.path.join(d, vds_sync.DEVICE_FILE)).read()
+    section = text.split('[FILAMENT]')[1]
+    return dict(l.split('=') for l in section.split() if '=' in l)
 
 
 class ProtocolTest(unittest.TestCase):
@@ -24,15 +56,77 @@ class ProtocolTest(unittest.TestCase):
         self.assertIsNone(vds_sync.parse_m14("M14 ok. 0 A:0 0 B:0 0"))
         self.assertIsNone(vds_sync.parse_m14("garbage"))
 
-    def test_choose_preset(self):
-        p = vds_sync.DEFAULT_PRESETS
-        self.assertEqual(vds_sync.choose_preset(['ABS'], p), ((80, 240), []))
-        self.assertEqual(vds_sync.choose_preset(['ABS', 'PLA'], p)[0], (50, 240))
-        # one unknown spool makes the whole chamber unsafe to choose
-        self.assertEqual(vds_sync.choose_preset(['ABS', 'X'], p), (None, ['X']))
-        self.assertEqual(vds_sync.choose_preset([], p), (None, []))
-        for temp, minutes in p.values():
-            vds_sync.check_preset(temp, minutes)
+    def test_table_and_choose_material(self):
+        d = tempfile.mkdtemp()
+        write_stock_config(d)
+        table = vds_sync.load_table(os.path.join(d, vds_sync.TABLE_FILE))
+        # clamped as firmwareExe does at boot; bad lines skipped
+        self.assertEqual(table['PLA'], (50, 480))
+        self.assertNotIn('BROKEN', table)
+        self.assertEqual(table['Other'], (50, 480))
+        choose = vds_sync.choose_material
+        self.assertEqual(choose(['ABS'], table), ('ABS', []))
+        self.assertEqual(choose(['ABS', 'PETG'], table), ('PETG', []))
+        # equal temperature: the longer time; names ignore case
+        self.assertEqual(choose(['pla', 'PVA-LOW'], table), ('PVA-LOW', []))
+        self.assertEqual(choose(['other'], table), ('Other', []))
+        # one unknown spool: no choice for the chamber
+        self.assertEqual(choose(['ABS', 'X'], table), (None, ['X']))
+        self.assertEqual(choose([], table), (None, []))
+
+    def test_write_device_config(self):
+        d = tempfile.mkdtemp()
+        write_stock_config(d)
+        path = os.path.join(d, vds_sync.DEVICE_FILE)
+        vds_sync.write_device_config(path, {'B': 'ABS'})
+        with open(path) as f:
+            text = f.read()
+        self.assertIn('[FILAMENT]\nA=PLA\nB=ABS\n', text)
+        self.assertIn('serial_num=TEST\n', text)
+        self.assertIn('total_a=12\n', text)
+        self.assertEqual(sorted(os.listdir(d)), sorted(
+            [vds_sync.TABLE_FILE, vds_sync.DEVICE_FILE]))  # no tmp left
+        with open(path, 'w') as f:      # no B, a duplicate A, then a section
+            f.write('[FILAMENT]\nA=PLA\nA=SILK\n[X]\ny=1\n')
+        vds_sync.write_device_config(path, {'A': 'PETG', 'B': 'ABS'})
+        with open(path) as f:
+            self.assertEqual(f.read(), '[FILAMENT]\nA=PETG\nB=ABS\n[X]\ny=1\n')
+        with open(path, 'w') as f:                    # no [FILAMENT] yet
+            f.write('[DEVICE]\nserial_num=TEST\n')
+        vds_sync.write_device_config(path, {'A': 'PETG'})
+        with open(path) as f:
+            self.assertEqual(f.read(),
+                             '[DEVICE]\nserial_num=TEST\n\n[FILAMENT]\nA=PETG\n')
+
+    def test_write_screen_material(self):
+        # a sparse file stands in for /proc/<pid>/mem
+        path = os.path.join(tempfile.mkdtemp(), 'mem')
+        with open(path, 'wb') as f:
+            for addr in vds_sync.SCREEN_MATERIAL.values():
+                f.seek(addr)
+                f.write(struct.pack('<II', addr + 8, 3) + b'PLA\0' + b'\xaa' * 12)
+        def text(chamber):
+            addr = vds_sync.SCREEN_MATERIAL[chamber]
+            with open(path, 'rb') as f:
+                f.seek(addr)
+                data = f.read(24)
+            self.assertEqual(data[0:4], struct.pack('<I', addr + 8))
+            length = struct.unpack('<I', data[4:8])[0]
+            self.assertEqual(data[8 + length], 0)
+            return data[8:8 + length].decode()
+        vds_sync.write_screen_materials(path, {'B': 'PETG-CF', 'A': 'ABS'})
+        self.assertEqual((text('A'), text('B')), ('ABS', 'PETG-CF'))
+        with self.assertRaises(ValueError):            # longer than inline
+            vds_sync.write_screen_materials(path, {'A': 'PLA', 'B': 'X' * 16})
+        with open(path, 'r+b') as f:                   # B's text on the heap
+            f.seek(vds_sync.SCREEN_MATERIAL['B'])
+            f.write(struct.pack('<I', 0x2a00000))
+        with self.assertRaises(ValueError):
+            vds_sync.write_screen_materials(path, {'A': 'PLA', 'B': 'ABS'})
+        with open(path, 'r+b') as f:
+            f.seek(vds_sync.SCREEN_MATERIAL['B'])
+            f.write(struct.pack('<I', vds_sync.SCREEN_MATERIAL['B'] + 8))
+        self.assertEqual((text('A'), text('B')), ('ABS', 'PETG-CF'))  # untouched
 
     def test_allowlist(self):
         link = vds_sync.VdsLink('/dev/null', 1., lambda s: None)
@@ -115,6 +209,7 @@ class SharedLinkTest(unittest.TestCase):
                                      lambda: self.owner, shared_interval=0.3,
                                      may_freeze=lambda: self.freeze_ok)
         self.link.signal = self.fake_signal
+        self.link.wait_stopped = lambda pid: None
         self.link.start()
 
     def fake_signal(self, pid, sig):
@@ -201,6 +296,41 @@ class SharedLinkTest(unittest.TestCase):
         os.close(firmware)
         self.assertIn(owed, got)
         self.assert_balanced()
+
+    def frozen(self, fn, prepare=None):
+        ev, out = threading.Event(), []
+        self.link.request_frozen(fn, lambda r: (out.append(r), ev.set()),
+                                 prepare)
+        self.assertTrue(ev.wait(3.))
+        return out[0]
+
+    def test_frozen_call_resumes_even_on_error(self):
+        self.call("M11 C0")
+        seen = []
+        def fn(pid):
+            seen.append((pid, self.signals[-1][1]))   # stopped while inside
+            return None
+        self.assertEqual(self.frozen(fn), ('ran', None))
+        self.assertEqual(seen, [(self.PID, vds_sync.signal.SIGSTOP)])
+        def boom(pid):
+            raise ValueError("bad layout")
+        self.assertEqual(self.frozen(boom), ('ran', "bad layout"))
+        stops = len(self.signals)                     # refused before freezing
+        self.assertEqual(self.frozen(fn, lambda pid: "wrong build"),
+                         ('ran', "wrong build"))
+        self.freeze_ok = False                        # printer busy
+        self.assertEqual(self.frozen(fn), ('ran', "printer busy"))
+        self.assertEqual(len(seen), 1)
+        self.assert_balanced()
+
+    def test_frozen_request_dropped_when_screen_restarts(self):
+        self.call("M11 C0")
+        self.freeze_ok = False                        # quiesce polls
+        time.sleep(0.5)
+        self.owner = 5555                             # firmwareExe restarted
+        ran = []
+        self.assertIsNone(self.frozen(ran.append))    # dropped, not 'ran'
+        self.assertEqual(ran, [])
 
     def test_switches_mode_when_firmware_exe_goes(self):
         self.call("M11 C0")
@@ -323,11 +453,16 @@ class Config:
 class KlipperGlueTest(unittest.TestCase):
     def setUp(self):
         self.vds = FakeVds()
+        self.stock = tempfile.mkdtemp() + '/'
+        write_stock_config(self.stock)
+        self.real_stock, vds_sync.STOCK_CONFIG = vds_sync.STOCK_CONFIG, self.stock
+        # the host's own processes must not matter (a real firmwareExe runs
+        # when the tests run on the printer)
+        self.real_pid, vds_sync.firmware_pid = vds_sync.firmware_pid, lambda: None
         self.zc = ZmodColor(['PLA', 'ABS', 'PETG', 'PETG'])
         self.printer = Printer(self.zc)
         self.mod = vds_sync.load_config(Config(
-            self.printer, serial=self.vds.port, poll_interval=0.2,
-            preset_petg='60, 120'))
+            self.printer, serial=self.vds.port, poll_interval=0.2))
         self.printer.handlers['klippy:ready']()
         for tool, chamber in ((1, 'A'), (2, 'A'), (3, 'B'), (4, 'B')):
             self.mod.cmd_VDS_MAP(Gcmd(tool=tool, chamber=chamber))
@@ -338,16 +473,66 @@ class KlipperGlueTest(unittest.TestCase):
     def tearDown(self):
         self.printer.handlers['klippy:disconnect']()
         self.vds.close()
+        vds_sync.STOCK_CONFIG = self.real_stock
+        vds_sync.firmware_pid = self.real_pid
 
     def sent(self):
         return [f.strip() for f in self.vds.received]
 
-    def test_sync_uses_lowest_temperature_per_chamber(self):
+    def test_sync_sets_lowest_temperature_material(self):
         # T2 (ABS) has no filament loaded but its spool is still in chamber A
-        self.mod.cmd_VDS_SYNC(Gcmd())
-        self.assertIn("M10 C0 L50 S240", self.sent())          # PLA + ABS
-        self.assertIn("M10 C1 L60 S120", self.sent())          # PETG override
-        self.assertEqual(self.vds.ch[1]['temp'], 60)
+        gcmd = Gcmd()
+        self.mod.cmd_VDS_SYNC(gcmd)
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PETG'})
+        self.assertIn("chamber A: ABS, PLA -> PLA (50 C, 8 h)", gcmd.messages[0])
+        status = self.mod.get_status(0.)
+        self.assertEqual((status['material_a'], status['material_b']),
+                         ('PLA', 'PETG'))
+        self.assertFalse(any('M10' in f for f in self.sent()))  # never dries
+
+    def test_sync_writes_running_screen(self):
+        writes, real = [], (vds_sync.write_screen_materials,
+                            vds_sync.screen_build_ok, vds_sync.firmware_pid)
+        vds_sync.write_screen_materials = lambda path, plan: writes.append(
+            (path, dict(plan)))
+        vds_sync.screen_build_ok = lambda pid: pid == 4242
+        try:
+            self.assertIsNone(self.mod._check_screen(4242))
+            self.assertIsNone(self.mod._apply(4242, {'B': 'ABS', 'A': 'PETG'}))
+            self.assertEqual(writes, [('/proc/4242/mem', {'A': 'PETG', 'B': 'ABS'})])
+            self.assertEqual(device_materials(self.stock), {'A': 'PETG', 'B': 'ABS'})
+            self.assertIn('not firmware 2.0.2', self.mod._check_screen(77))
+            # a USB adapter while the screen runs: the screen is not frozen
+            vds_sync.firmware_pid = lambda: 4242
+            self.assertIn('not sharing', self.mod._check_screen(None))
+            vds_sync.firmware_pid = lambda: None
+            self.assertIsNone(self.mod._check_screen(None))   # screen off
+            os.remove(self.stock + vds_sync.DEVICE_FILE)
+            self.assertIn('pick a material once',
+                          self.mod._apply(4242, {'A': 'PLA'}))
+            self.assertEqual(len(writes), 1)
+        finally:
+            (vds_sync.write_screen_materials, vds_sync.screen_build_ok,
+             vds_sync.firmware_pid) = real
+
+    def test_sync_leaves_drying_chamber_alone(self):
+        self.mod.cmd_VDS_START(Gcmd(chamber='A', temp=50, time=60))
+        with self.assertRaises(Gcmd.error) as cm:
+            self.mod.cmd_VDS_SYNC(Gcmd())
+        self.assertIn('chamber A: drying, not changed', str(cm.exception))
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PETG'})
+        self.zc.materials[2] = 'ABS'
+        with self.assertRaises(Gcmd.error):
+            self.mod.cmd_VDS_SYNC(Gcmd(chamber='A'))
+        self.assertEqual(device_materials(self.stock)['B'], 'PETG')
+        # started on the stock screen since the last poll: fresh status wins
+        self.mod.cmd_VDS_STOP(Gcmd(chamber='A'))
+        self.mod.chambers[1]['state'] = 'idle'
+        self.vds.ch[1].update(state=2, mode=2, end=time.time() + 600)
+        with self.assertRaises(Gcmd.error) as cm:
+            self.mod.cmd_VDS_SYNC(Gcmd(chamber='B'))
+        self.assertIn('chamber B: drying', str(cm.exception))
+        self.assertEqual(device_materials(self.stock)['B'], 'PETG')
 
     def test_map_limits_saves_and_reloads(self):
         with self.assertRaises(Gcmd.error):                 # A already full
@@ -372,6 +557,8 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertIn("Tool 4 (PETG)", text)
         self.assertIn("A|VDS_MAP TOOL=1 CHAMBER=A DIALOG=1|2E7D32", text)  # current
         self.assertIn("none|VDS_MAP TOOL=1 CHAMBER=NONE DIALOG=1|616161", text)
+        self.assertIn("Auto sync off|VDS_AUTO_SYNC ENABLE=1 DIALOG=1|616161",
+                      text)
         gcmd = Gcmd(tool=1, chamber='NONE', dialog=1)          # button press
         self.mod.cmd_VDS_MAP(gcmd)
         self.assertIn("none|VDS_MAP TOOL=1 CHAMBER=NONE DIALOG=1|2E7D32",
@@ -379,18 +566,20 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertEqual(self.mod._tools('A'), [2])
 
     def test_sync_needs_mapping(self):
+        self.mod.tool_map = {3: 'B'}
+        self.mod.cmd_VDS_SYNC(Gcmd())                # unmapped A is skipped
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PETG'})
         self.mod.tool_map = {}
         with self.assertRaises(Gcmd.error) as cm:
             self.mod.cmd_VDS_SYNC(Gcmd())
         self.assertIn('no tools mapped', str(cm.exception))
-        self.assertFalse(any('M10' in f for f in self.sent()))
 
     def test_sync_refuses_unknown_material(self):
         self.zc.materials[0] = 'MYSTERY'
-        with self.assertRaises(Gcmd.error):
+        with self.assertRaises(Gcmd.error) as cm:
             self.mod.cmd_VDS_SYNC(Gcmd())
-        self.assertNotIn("M10 C0", " ".join(self.sent()))
-        self.assertIn("M10 C1 L60 S120", self.sent())          # B still synced
+        self.assertIn('MYSTERY not in the stock material table', str(cm.exception))
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PETG'})
 
     def test_lost_m10_reply_is_confirmed_by_status(self):
         real = self.vds._handle
@@ -431,9 +620,10 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertFalse(self.mod._busy())
         self.mod.link.owner = None
 
-    def test_auto_sync_debounced_and_confirmed(self):
-        self.mod.auto_sync = True
-        self.mod._auto_timer(0.)                     # baseline, no heating
+    def test_auto_sync_once_per_change(self):
+        self.mod.cmd_VDS_AUTO_SYNC(Gcmd(enable=1))
+        self.mod._auto_timer(0.)                     # baseline: nothing set
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PLA'})
         self.zc.materials[2] = self.zc.materials[3] = 'ABS'
         self.mod._auto_timer(5.)
         self.zc.materials[2] = self.zc.materials[3] = 'PETG'   # flicker back
@@ -441,13 +631,33 @@ class KlipperGlueTest(unittest.TestCase):
         for t in (15., 20.):
             self.zc.materials[2] = self.zc.materials[3] = 'ABS'
             self.mod._auto_timer(t)
-        time.sleep(0.5)
-        self.assertFalse(any('M10' in f for f in self.sent()))  # 2 samples only
+        self.assertEqual(device_materials(self.stock)['B'], 'PLA')  # 2 samples
         self.mod._auto_timer(25.)                    # third equal sample
-        time.sleep(0.8)
-        self.assertIn('M10 C1 L80 S240', self.sent())
-        self.mod._auto_timer(30.)                    # running: pending cleared
-        self.assertIsNone(self.mod.pending[1])
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'ABS'})
+        # the user then picks another material on the dryer screen: kept
+        vds_sync.write_device_config(self.stock + vds_sync.DEVICE_FILE, {'B': 'PETG'})
+        for t in (30., 35., 40., 45.):
+            self.mod._auto_timer(t)
+        self.assertEqual(device_materials(self.stock)['B'], 'PETG')
+        self.assertFalse(any('M10' in f for f in self.sent()))  # never dries
+
+    def test_auto_sync_switch_is_saved(self):
+        self.assertFalse(self.mod.auto_sync)
+        self.mod.cmd_VDS_AUTO_SYNC(Gcmd(enable=1))
+        saved = self.printer.objects['save_variables'].allVariables
+        self.assertEqual(saved['vds_auto_sync'], '1')
+        printer = Printer(self.zc)                          # Klipper restart
+        printer.objects['save_variables'] = self.printer.objects['save_variables']
+        mod = vds_sync.load_config(Config(printer, serial=self.vds.port))
+        printer.handlers['klippy:ready']()
+        self.assertTrue(mod.auto_sync)
+        printer.handlers['klippy:disconnect']()
+        self.mod._auto_timer(0.)
+        self.zc.materials[0] = 'MYSTERY'              # off: never touched
+        self.mod.cmd_VDS_AUTO_SYNC(Gcmd(enable=0))
+        for t in (5., 10., 15.):
+            self.mod._auto_timer(t)
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PLA'})
 
 
 if __name__ == '__main__':
