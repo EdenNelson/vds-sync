@@ -2,7 +2,17 @@
 
 A Klipper / Z-Mod plugin for the FlashForge VDS filament dryer. On a Creator 5 / 5 Pro it sets each dryer chamber's material on the printer's own VDS screen from the material of the tools fed from that chamber, so the screen shows that material's recommended drying temperature and time. You press Start on the screen. The sync never starts drying.
 
-Made for the Creator 5 Pro with firmware 2.0.2 and a VDS with firmware V1.0.5, and tested on that combination only. Other screen firmware is detected and the sync refuses to write.
+Made for the Creator 5 / 5 Pro with Z-Mod and the stock screen. Tested on a Creator 5 Pro with stock firmware 2.0.2 and a VDS with firmware V1.0.5.
+
+### Firmware support
+
+| Printer | Stock firmware | Material sync |
+|---|---|---|
+| Creator 5 Pro | 2.0.2 | tested |
+| Creator 5 Pro | 2.0.0, 1.9.9 | should work, not tested |
+| Creator 5 | 2.0.2, 2.0.0, 1.9.9 | should work, not tested (that the Creator 5 has a working VDS port is not verified) |
+
+"Should work" comes from a static comparison of each version's stock screen program with the tested one. Any other screen build (for example 2.0.1) is detected and the sync refuses with `stock screen build <md5> is not supported, please report it`. Status, start and stop don't depend on the build. Please [open an issue](https://github.com/EdenNelson/vds-sync/issues) with your printer, firmware version and the result, whether it worked or not.
 
 ### Tested on the printer (screen on)
 
@@ -69,7 +79,7 @@ With the native screen on, the stock screen program (firmwareExe) keeps the drye
 - The bytes the stock program was owed are returned to it before it resumes.
 - If Klipper is killed mid-exchange, a small watchdog process resumes the stock program at once.
 - The stock VDS tab keeps working and shows what the plugin started.
-- A sync freezes the screen program for a moment and writes the chamber's material into it, at a fixed address checked for firmware 2.0.2 (any other build is refused), and into `device_config.conf`. None of the screen program's code is run. With the screen off, only `device_config.conf` is written; the screen reads it when it starts.
+- A sync freezes the screen program for a moment and writes the chamber's material into it, at an address known for each supported build (any other build is refused), and into `device_config.conf`. None of the screen program's code is run. With the screen off, only `device_config.conf` is written; the screen reads it when it starts.
 
 With the screen off (`DISPLAY_OFF`), or with a USB RS-485 adapter (`serial: /dev/ttyUSB0`; CH340, CP2102 or PL2303, since the C5 kernel has no FTDI driver), the plugin owns the port and reads status every 2 s (`poll_interval`). With an adapter, `VDS_SYNC` works only with the screen off.
 

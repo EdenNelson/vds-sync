@@ -41,8 +41,24 @@ TABLE_FILE = 'filament_drying.conf'   # NAME=temp,minutes,max_temp
 DEVICE_FILE = 'device_config.conf'    # [FILAMENT] A=NAME B=NAME
 TOOLS_FILE = 'filament.json'          # exN_filament_type: index below
 SCREEN_EXE = '/usr/prog/PROGRAM/software/firmwareExe'
-SCREEN_MD5 = 'd78e3568072367128e1c3d1048d52c64'   # firmwareExe 2.0.2
-SCREEN_MATERIAL = {'A': 0x1422230, 'B': 0x1422248}  # std::string in its RAM
+# Stock screen builds (firmwareExe md5, Z-Mod patched and stock) -> address
+# of chamber A's material std::string in its RAM; chamber B follows at +0x18.
+# Only C5 Pro 2.0.2 is hardware-tested; the others come from static analysis.
+SCREEN_BUILDS = {
+    'd78e3568072367128e1c3d1048d52c64': ('C5 Pro 2.0.2', 0x1422230),
+    '540ea0b62024062fed301a632cebd5ab': ('C5 Pro 2.0.2', 0x1422230),
+    'a4e8b946aa65a16679974110807fcec8': ('C5 2.0.2', 0x1421550),
+    '928a14ef17cf1a2dd528dab318cfc1bb': ('C5 2.0.2', 0x1421550),
+    'decae3157709b8de8e4aac8cb63952eb': ('C5 Pro 2.0.0', 0x13ba510),
+    '01c4480248a21fd33528ae0eeb38b5a5': ('C5 Pro 2.0.0', 0x13ba510),
+    '7d0425ace702cfda734d7cc27e60bf6e': ('C5 2.0.0', 0x13ba1f0),
+    'd6a0d7c31eb16e0520e25c67a8b6221a': ('C5 2.0.0', 0x13ba1f0),
+    '7a4377546ec501efccc0b50e42177a14': ('C5 Pro 1.9.9', 0x13780f0),
+    '2b92736aba576885378d5684d3370072': ('C5 Pro 1.9.9', 0x13780f0),
+    '1a02461a6106324ce3bdd2a33b3bc03e': ('C5 1.9.9', 0x1377460),
+    '50bce9af77fb537e2170087102785d4a': ('C5 1.9.9', 0x1377460),
+}
+CHAMBER_OFFSET = {'A': 0, 'B': 0x18}
 # The screen's tool material types, in its order (firmwareExe 2.0.2).
 # zmod_color uses a shorter list without PAHT-CF, so its names are wrong
 # from index 8 on, and past its end it reports PLA.
@@ -164,13 +180,13 @@ def write_device_config(path, plan):
         os.close(fd)
 
 
-def write_screen_materials(mem_path, plan, check_only=False):
+def write_screen_materials(mem_path, base, plan, check_only=False):
     # firmwareExe must be stopped. Its chamber material is a std::string
     # with the text inline (at most 15 characters): text, NUL, length.
     # Every chamber is checked before anything is written.
     with open(mem_path, 'r+b', buffering=0) as mem:
         for chamber, name in plan.items():
-            addr = SCREEN_MATERIAL[chamber]
+            addr = base + CHAMBER_OFFSET[chamber]
             mem.seek(addr)
             ptr, length = struct.unpack('<II', mem.read(8))
             if ptr != addr + 8 or length > 15 or len(name.encode('ascii')) > 15:
@@ -178,19 +194,19 @@ def write_screen_materials(mem_path, plan, check_only=False):
         if check_only:
             return
         for chamber, name in plan.items():
-            addr = SCREEN_MATERIAL[chamber]
+            addr = base + CHAMBER_OFFSET[chamber]
             mem.seek(addr + 8)
             mem.write(name.encode('ascii') + b'\0')
             mem.seek(addr + 4)
             mem.write(struct.pack('<I', len(name)))
 
 
-def screen_build_ok(path):
+def screen_md5(path):
     md5 = hashlib.md5()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(65536), b''):
             md5.update(chunk)
-    return md5.hexdigest() == SCREEN_MD5
+    return md5.hexdigest()
 
 
 def wait_stopped(pid, timeout=1.):
@@ -593,7 +609,7 @@ class VdsSync:
         # set with VDS_MAP, saved in save_variables. Unmapped = not synced.
         self.tool_map = {}
         self.synced = {'A': '', 'B': ''}     # material last set by a sync
-        self.screen_checked = None           # (pid, build ok)
+        self.screen_checked = None           # (pid, md5)
         find = firmware_pid if self.port == STOCK_PORT else None
         self.link = VdsLink(self.port, poll, self._worker_status, find,
                             shared, lambda: not self._busy())
@@ -840,11 +856,12 @@ class VdsSync:
         if self.screen_checked is None or self.screen_checked[0] != pid:
             path = SCREEN_EXE if pid is None else '/proc/%d/exe' % (pid,)
             try:
-                self.screen_checked = (pid, screen_build_ok(path))
+                self.screen_checked = (pid, screen_md5(path))
             except OSError:
-                self.screen_checked = (pid, False)
-        if not self.screen_checked[1]:
-            return "stock screen is not firmware 2.0.2"
+                self.screen_checked = (pid, 'unreadable')
+        if self.screen_checked[1] not in SCREEN_BUILDS:
+            return ("stock screen build %s is not supported, please report it"
+                    % (self.screen_checked[1],))
         return None
 
     def _apply(self, pid, plan):
@@ -855,10 +872,11 @@ class VdsSync:
                     % (device,))
         mem = None if pid is None else '/proc/%d/mem' % (pid,)
         if mem is not None:
-            write_screen_materials(mem, plan, check_only=True)
+            base = SCREEN_BUILDS[self.screen_checked[1]][1]
+            write_screen_materials(mem, base, plan, check_only=True)
         write_device_config(device, plan)
         if mem is not None:
-            write_screen_materials(mem, plan)
+            write_screen_materials(mem, base, plan)
         return None
 
     def _why(self):

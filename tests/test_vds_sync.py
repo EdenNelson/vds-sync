@@ -29,6 +29,9 @@ B=PLA
 """
 
 
+PRO_202 = 'd78e3568072367128e1c3d1048d52c64'
+
+
 def write_stock_config(d):
     for name, text in ((vds_sync.TABLE_FILE, TABLE),
                        (vds_sync.DEVICE_FILE, DEVICE)):
@@ -106,11 +109,11 @@ class ProtocolTest(unittest.TestCase):
         # a sparse file stands in for /proc/<pid>/mem
         path = os.path.join(tempfile.mkdtemp(), 'mem')
         with open(path, 'wb') as f:
-            for addr in vds_sync.SCREEN_MATERIAL.values():
+            for addr in (0x1422230, 0x1422248):
                 f.seek(addr)
                 f.write(struct.pack('<II', addr + 8, 3) + b'PLA\0' + b'\xaa' * 12)
         def text(chamber):
-            addr = vds_sync.SCREEN_MATERIAL[chamber]
+            addr = 0x1422230 + vds_sync.CHAMBER_OFFSET[chamber]
             with open(path, 'rb') as f:
                 f.seek(addr)
                 data = f.read(24)
@@ -118,18 +121,18 @@ class ProtocolTest(unittest.TestCase):
             length = struct.unpack('<I', data[4:8])[0]
             self.assertEqual(data[8 + length], 0)
             return data[8:8 + length].decode()
-        vds_sync.write_screen_materials(path, {'B': 'PETG-CF', 'A': 'ABS'})
+        vds_sync.write_screen_materials(path, 0x1422230, {'B': 'PETG-CF', 'A': 'ABS'})
         self.assertEqual((text('A'), text('B')), ('ABS', 'PETG-CF'))
         with self.assertRaises(ValueError):            # longer than inline
-            vds_sync.write_screen_materials(path, {'A': 'PLA', 'B': 'X' * 16})
+            vds_sync.write_screen_materials(path, 0x1422230, {'A': 'PLA', 'B': 'X' * 16})
         with open(path, 'r+b') as f:                   # B's text on the heap
-            f.seek(vds_sync.SCREEN_MATERIAL['B'])
+            f.seek(0x1422248)
             f.write(struct.pack('<I', 0x2a00000))
         with self.assertRaises(ValueError):
-            vds_sync.write_screen_materials(path, {'A': 'PLA', 'B': 'ABS'})
+            vds_sync.write_screen_materials(path, 0x1422230, {'A': 'PLA', 'B': 'ABS'})
         with open(path, 'r+b') as f:
-            f.seek(vds_sync.SCREEN_MATERIAL['B'])
-            f.write(struct.pack('<I', vds_sync.SCREEN_MATERIAL['B'] + 8))
+            f.seek(0x1422248)
+            f.write(struct.pack('<I', 0x1422248 + 8))
         self.assertEqual((text('A'), text('B')), ('ABS', 'PETG-CF'))  # untouched
 
     def test_allowlist(self):
@@ -459,8 +462,8 @@ class KlipperGlueTest(unittest.TestCase):
         # the host's own processes must not matter (a real firmwareExe runs
         # when the tests run on the printer)
         self.real_pid, vds_sync.firmware_pid = vds_sync.firmware_pid, lambda: None
-        self.real_build, vds_sync.screen_build_ok = (vds_sync.screen_build_ok,
-                                                     lambda path: True)
+        self.real_md5, vds_sync.screen_md5 = (vds_sync.screen_md5,
+                                              lambda path: PRO_202)
         self.zc = ZmodColor(['PLA', 'ABS', 'PETG', 'PETG'])
         self.printer = Printer(self.zc)
         self.mod = vds_sync.load_config(Config(
@@ -477,7 +480,7 @@ class KlipperGlueTest(unittest.TestCase):
         self.vds.close()
         vds_sync.STOCK_CONFIG = self.real_stock
         vds_sync.firmware_pid = self.real_pid
-        vds_sync.screen_build_ok = self.real_build
+        vds_sync.screen_md5 = self.real_md5
 
     def sent(self):
         return [f.strip() for f in self.vds.received]
@@ -494,33 +497,39 @@ class KlipperGlueTest(unittest.TestCase):
 
     def test_sync_writes_running_screen(self):
         writes, real = [], (vds_sync.write_screen_materials,
-                            vds_sync.screen_build_ok, vds_sync.firmware_pid)
-        vds_sync.write_screen_materials = lambda path, plan, check_only=False: \
-            writes.append((path, dict(plan), check_only))
-        vds_sync.screen_build_ok = lambda path: path in ('/proc/4242/exe',
-                                                         vds_sync.SCREEN_EXE)
+                            vds_sync.screen_md5, vds_sync.firmware_pid)
+        vds_sync.write_screen_materials = lambda path, base, plan, check_only=False: \
+            writes.append((path, base, dict(plan), check_only))
+        md5s = {'/proc/4242/exe': PRO_202, '/proc/77/exe': 'f' * 32,
+                '/proc/55/exe': '1a02461a6106324ce3bdd2a33b3bc03e',  # C5 1.9.9
+                vds_sync.SCREEN_EXE: PRO_202}
+        vds_sync.screen_md5 = lambda path: md5s[path]
         try:
             self.assertIsNone(self.mod._check_screen(4242))
             self.assertIsNone(self.mod._apply(4242, {'B': 'ABS', 'A': 'PETG'}))
             plan = {'A': 'PETG', 'B': 'ABS'}           # checked, file, written
-            self.assertEqual(writes, [('/proc/4242/mem', plan, True),
-                                      ('/proc/4242/mem', plan, False)])
+            self.assertEqual(writes, [('/proc/4242/mem', 0x1422230, plan, True),
+                                      ('/proc/4242/mem', 0x1422230, plan, False)])
             self.assertEqual(device_materials(self.stock), plan)
-            self.assertIn('not firmware 2.0.2', self.mod._check_screen(77))
+            self.assertIn('build ffff', self.mod._check_screen(77))
+            self.assertIn('please report', self.mod._check_screen(77))
+            self.assertIsNone(self.mod._check_screen(55))     # another build
+            self.mod._apply(55, {'A': 'PLA'})
+            self.assertEqual(writes[-1][:2], ('/proc/55/mem', 0x1377460))
             # a USB adapter while the screen runs: the screen is not frozen
             vds_sync.firmware_pid = lambda: 4242
             self.assertIn('not sharing', self.mod._check_screen(None))
             vds_sync.firmware_pid = lambda: None
             self.assertIsNone(self.mod._check_screen(None))   # screen off, 2.0.2
             self.mod.screen_checked = None                    # other build on disk
-            vds_sync.screen_build_ok = lambda path: False
-            self.assertIn('not firmware 2.0.2', self.mod._check_screen(None))
+            md5s[vds_sync.SCREEN_EXE] = '0' * 32
+            self.assertIn('not supported', self.mod._check_screen(None))
             os.remove(self.stock + vds_sync.DEVICE_FILE)
             self.assertIn('pick a material once',
                           self.mod._apply(4242, {'A': 'PLA'}))
-            self.assertEqual(len(writes), 2)
+            self.assertEqual(len(writes), 4)
         finally:
-            (vds_sync.write_screen_materials, vds_sync.screen_build_ok,
+            (vds_sync.write_screen_materials, vds_sync.screen_md5,
              vds_sync.firmware_pid) = real
 
     def test_sync_leaves_drying_chamber_alone(self):
