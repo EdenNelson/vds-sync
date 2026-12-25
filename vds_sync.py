@@ -194,6 +194,14 @@ def wait_stopped(pid, timeout=1.):
         time.sleep(0.01)
 
 
+def loaded_materials(slots):
+    # zmod_color slots -> {tool: material} for tools with filament loaded.
+    # An empty tool keeps its last material (the screen shows it as "/"):
+    # it counts as nothing, as does an unset material ("?").
+    return {int(s['ID']): s['Material'].upper() for s in slots
+            if s.get('hasFilament') and s.get('Material') not in (None, '', '?')}
+
+
 def firmware_pid():
     try:
         pids = os.listdir('/proc')
@@ -665,9 +673,7 @@ class VdsSync:
         slots = zc.get_status(eventtime).get('slots') or []
         if not slots:
             return None
-        # Every material set for the chamber's tools, loaded or not: an
-        # unloaded spool still sits in the dryer.
-        types = {int(s['ID']): s['Material'].upper() for s in slots}
+        types = loaded_materials(slots)
         return [sorted(set(types[t] for t in self._tools(name) if t in types))
                 for name in 'AB']
 
@@ -731,6 +737,9 @@ class VdsSync:
             name = 'AB'[idx]
             if not self._tools(name):
                 errors.append("chamber %s: no tools mapped (VDS_MAP)" % (name,))
+            elif not materials[idx]:
+                done.append("chamber %s: no filament loaded on tools %s, "
+                            "not changed" % (name, self._tools(name)))
             elif status[idx]['state'] != 'idle':
                 errors.append("chamber %s: drying, not changed; run VDS_SYNC "
                               "CHAMBER=%s when it is done" % (name, name))
@@ -739,7 +748,7 @@ class VdsSync:
                 if material is None:
                     errors.append("chamber %s: %s not in the stock material "
                                   "table, not changed"
-                                  % (name, ', '.join(unknown) or 'no material'))
+                                  % (name, ', '.join(unknown)))
                 else:
                     plan[name] = material
                     done.append("chamber %s: %s -> %s (%d C, %d h)"
@@ -893,7 +902,9 @@ class VdsSync:
         # Klipper prompt dialog, as Z-Mod's own menus (Fluidd / Mainsail)
         zc = self.printer.lookup_object('zmod_color', None)
         slots = zc.get_status(self.reactor.monotonic()).get('slots', []) if zc else []
-        materials = {int(s['ID']): s['Material'] for s in slots}
+        loaded = loaded_materials(slots)
+        materials = {int(s['ID']): loaded.get(int(s['ID']), 'empty')
+                     for s in slots}
         tools = sorted(set(materials) | set(self.tool_map)) or [1, 2, 3, 4]
         out = ["action:prompt_begin VDS: spool location"]
         for t in tools:

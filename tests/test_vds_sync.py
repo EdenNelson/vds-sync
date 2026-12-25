@@ -395,8 +395,10 @@ class ZmodColor:
     display = False
     def __init__(self, materials):
         self.materials = materials
+        self.empty = set()                # tools shown as "/" on the screen
     def get_status(self, eventtime):
-        return {'slots': [{'ID': str(i + 1), 'Material': m, 'hasFilament': i != 1}
+        return {'slots': [{'ID': str(i + 1), 'Material': m,
+                           'hasFilament': i + 1 not in self.empty}
                           for i, m in enumerate(self.materials)]}
 
 
@@ -480,7 +482,6 @@ class KlipperGlueTest(unittest.TestCase):
         return [f.strip() for f in self.vds.received]
 
     def test_sync_sets_lowest_temperature_material(self):
-        # T2 (ABS) has no filament loaded but its spool is still in chamber A
         gcmd = Gcmd()
         self.mod.cmd_VDS_SYNC(gcmd)
         self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PETG'})
@@ -564,6 +565,21 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertIn("none|VDS_MAP TOOL=1 CHAMBER=NONE DIALOG=1|2E7D32",
                       "\n".join(gcmd.messages))
         self.assertEqual(self.mod._tools('A'), [2])
+
+    def test_empty_tool_counts_as_nothing(self):
+        # empty tools keep their last material in zmod_color
+        self.zc.empty = {1, 3, 4}
+        self.zc.materials[3] = '?'
+        gcmd = Gcmd()
+        self.mod.cmd_VDS_SYNC(gcmd)                  # no error for chamber B
+        self.assertEqual(device_materials(self.stock), {'A': 'ABS', 'B': 'PLA'})
+        self.assertIn("chamber A: ABS -> ABS (80 C, 12 h)", gcmd.messages[0])
+        self.assertIn("chamber B: no filament loaded on tools [3, 4], not changed",
+                      gcmd.messages[0])
+        gcmd = Gcmd()
+        self.mod.cmd_VDS_MAP(gcmd)
+        self.assertIn("Tool 1 (empty)", "\n".join(gcmd.messages))
+        self.assertIn("Tool 2 (ABS)", "\n".join(gcmd.messages))
 
     def test_sync_needs_mapping(self):
         self.mod.tool_map = {3: 'B'}
