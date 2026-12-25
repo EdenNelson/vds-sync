@@ -222,12 +222,17 @@ class Gcmd:
             raise self.error("missing " + name)
         return default
     def get_int(self, name, default=Exception, minval=None, maxval=None):
-        value = int(self.get(name, default))
+        value = self.get(name, default)
+        if value is None:
+            return None
+        value = int(value)
         if (minval is not None and value < minval) or (
                 maxval is not None and value > maxval):
             raise self.error("%s out of range" % (name,))
         return value
     def respond_info(self, msg):
+        self.messages.append(msg)
+    def respond_raw(self, msg):
         self.messages.append(msg)
     class error(Exception):
         pass
@@ -265,9 +270,15 @@ class ZmodColor:
                           for i, m in enumerate(self.materials)]}
 
 
+class SaveVariables:
+    def __init__(self):
+        self.allVariables = {}
+
+
 class Printer:
     def __init__(self, zc):
-        self.reactor, self.objects, self.handlers = Reactor(), {'zmod_color': zc}, {}
+        self.reactor, self.handlers = Reactor(), {}
+        self.objects = {'zmod_color': zc, 'save_variables': SaveVariables()}
         self.commands = {}
         self.objects['gcode'] = self
     def get_reactor(self):
@@ -278,6 +289,12 @@ class Printer:
         self.handlers[event] = cb
     def is_shutdown(self):
         return False
+    def run_script_from_command(self, script):
+        # SAVE_VARIABLE VARIABLE=x VALUE='"..."' -> save_variables
+        import shlex
+        args = dict(a.split('=', 1) for a in shlex.split(script)[1:])
+        sv = self.objects['save_variables']
+        sv.allVariables[args['VARIABLE'].lower()] = args['VALUE'].strip('"')
     def register_command(self, name, func, when_not_ready=False, desc=None):
         self.commands[name] = func
     def respond_info(self, msg):
@@ -312,6 +329,8 @@ class KlipperGlueTest(unittest.TestCase):
             self.printer, serial=self.vds.port, poll_interval=0.2,
             preset_petg='60, 120'))
         self.printer.handlers['klippy:ready']()
+        for tool, chamber in ((1, 'A'), (2, 'A'), (3, 'B'), (4, 'B')):
+            self.mod.cmd_VDS_MAP(Gcmd(tool=tool, chamber=chamber))
         deadline = time.time() + 3.
         while self.mod.chambers is None and time.time() < deadline:
             time.sleep(0.05)
@@ -329,6 +348,42 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertIn("M10 C0 L50 S240", self.sent())          # PLA + ABS
         self.assertIn("M10 C1 L60 S120", self.sent())          # PETG override
         self.assertEqual(self.vds.ch[1]['temp'], 60)
+
+    def test_map_limits_saves_and_reloads(self):
+        with self.assertRaises(Gcmd.error):                 # A already full
+            self.mod.cmd_VDS_MAP(Gcmd(tool=3, chamber='A'))
+        self.mod.cmd_VDS_MAP(Gcmd(tool=2, chamber='NONE'))
+        self.mod.cmd_VDS_MAP(Gcmd(tool=3, chamber='A'))
+        self.assertEqual(self.mod._tools('A'), [1, 3])
+        saved = self.printer.objects['save_variables'].allVariables
+        self.assertEqual(saved['vds_tool_chambers'], '1:A,3:A,4:B')
+        printer = Printer(self.zc)                          # Klipper restart
+        printer.objects['save_variables'] = self.printer.objects['save_variables']
+        mod = vds_sync.load_config(Config(printer, serial=self.vds.port))
+        printer.handlers['klippy:ready']()
+        self.assertEqual((mod._tools('A'), mod._tools('B')), ([1, 3], [4]))
+        printer.handlers['klippy:disconnect']()
+
+    def test_map_dialog(self):
+        gcmd = Gcmd()
+        self.mod.cmd_VDS_MAP(gcmd)
+        text = "\n".join(gcmd.messages)
+        self.assertIn("action:prompt_begin VDS: spool location", text)
+        self.assertIn("Tool 4 (PETG)", text)
+        self.assertIn("A|VDS_MAP TOOL=1 CHAMBER=A DIALOG=1|2E7D32", text)  # current
+        self.assertIn("none|VDS_MAP TOOL=1 CHAMBER=NONE DIALOG=1|616161", text)
+        gcmd = Gcmd(tool=1, chamber='NONE', dialog=1)          # button press
+        self.mod.cmd_VDS_MAP(gcmd)
+        self.assertIn("none|VDS_MAP TOOL=1 CHAMBER=NONE DIALOG=1|2E7D32",
+                      "\n".join(gcmd.messages))
+        self.assertEqual(self.mod._tools('A'), [2])
+
+    def test_sync_needs_mapping(self):
+        self.mod.tool_map = {}
+        with self.assertRaises(Gcmd.error) as cm:
+            self.mod.cmd_VDS_SYNC(Gcmd())
+        self.assertIn('no tools mapped', str(cm.exception))
+        self.assertFalse(any('M10' in f for f in self.sent()))
 
     def test_sync_refuses_unknown_material(self):
         self.zc.materials[0] = 'MYSTERY'

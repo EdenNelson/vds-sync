@@ -24,6 +24,8 @@ STATES = {0: 'idle', 2: 'running', 3: 'paused'}
 MODES = {0: 'none', 1: 'auto_dehumidify', 2: 'timed'}
 AUTO_INTERVAL = 5.               # seconds between material checks
 AUTO_STABLE = 3                  # equal samples before a change counts
+SPOOLS_PER_CHAMBER = 2
+MAP_VARIABLE = 'vds_tool_chambers'   # save_variables: "1:A,2:A,3:B"
 BUSY_HOLD = 60.                  # seconds after the toolhead was busy
 SILENT_BACKOFF = 300.            # shared port: wait after the dryer went quiet
 
@@ -394,8 +396,9 @@ class VdsSync:
         shared = config.getfloat('shared_poll_interval', 30., minval=10.,
                                  maxval=600.)
         self.auto_sync = config.getboolean('auto_sync', False)
-        self.tools = [config.getintlist('chamber_a_tools', (1, 2)),
-                      config.getintlist('chamber_b_tools', (3, 4))]
+        # Which spool sits in which chamber is only known to the user:
+        # set with VDS_MAP, saved in save_variables. Unmapped = not dried.
+        self.tool_map = {}
         self.presets = dict(DEFAULT_PRESETS)
         for opt in config.get_prefix_options('preset_'):
             try:
@@ -425,8 +428,8 @@ class VdsSync:
             self.printer.register_event_handler(
                 'idle_timeout:' + event,
                 lambda *args, busy=busy: self._set_busy(busy))
-        for name in ('VDS_STATUS', 'VDS_START', 'VDS_STOP',
-                     'VDS_DEHUMIDIFY', 'VDS_SYNC', 'VDS_AUTO_SYNC'):
+        for name in ('VDS_STATUS', 'VDS_START', 'VDS_STOP', 'VDS_DEHUMIDIFY',
+                     'VDS_SYNC', 'VDS_MAP', 'VDS_AUTO_SYNC'):
             self.gcode.register_command(
                 name, getattr(self, 'cmd_' + name),
                 when_not_ready=name in ('VDS_STATUS', 'VDS_STOP'),
@@ -450,6 +453,12 @@ class VdsSync:
         return getattr(ps, 'state', '') in ('printing', 'paused')
 
     def _ready(self):
+        sv = self.printer.lookup_object('save_variables', None)
+        saved = sv.allVariables.get(MAP_VARIABLE) if sv is not None else None
+        for item in str(saved or '').split(','):
+            tool, _, chamber = item.partition(':')
+            if tool.isdigit() and chamber in ('A', 'B'):
+                self.tool_map[int(tool)] = chamber
         self.link.start()
         self.reactor.register_timer(self._auto_timer, self.reactor.NOW)
 
@@ -518,8 +527,11 @@ class VdsSync:
         # Every material set for the chamber's tools, loaded or not: an
         # unloaded spool still sits in the dryer.
         types = {int(s['ID']): s['Material'].upper() for s in slots}
-        return [sorted(set(types[t] for t in tools if t in types))
-                for tools in self.tools]
+        return [sorted(set(types[t] for t in self._tools(name) if t in types))
+                for name in 'AB']
+
+    def _tools(self, chamber):
+        return sorted(t for t, c in self.tool_map.items() if c == chamber)
 
     def _auto_timer(self, eventtime):
         try:
@@ -563,6 +575,8 @@ class VdsSync:
             if not self.auto_sync:
                 continue
             name = 'AB'[idx]
+            if not new:
+                continue                    # no tools mapped to this chamber
             if self.chambers[idx]['state'] != 'idle':
                 self._notify("chamber %s material is now %s while drying; "
                              "run VDS_SYNC CHAMBER=%s to re-sync"
@@ -642,6 +656,9 @@ class VdsSync:
         errors = []
         for idx in ((0, 1) if chamber == 2 else (chamber,)):
             name = 'AB'[idx]
+            if not self._tools(name):
+                errors.append("chamber %s: no tools mapped (VDS_MAP)" % (name,))
+                continue
             preset, unknown = choose_preset(materials[idx], self.presets)
             if preset is None:
                 errors.append("chamber %s: no preset for %s"
@@ -657,6 +674,58 @@ class VdsSync:
         if errors:
             raise gcmd.error("vds_sync: " + "; ".join(errors))
 
+    cmd_VDS_MAP_help = "Spool location: TOOL=1.. CHAMBER=A|B|NONE (no args: dialog)"
+    def cmd_VDS_MAP(self, gcmd):
+        tool = gcmd.get_int('TOOL', None, minval=1)
+        if tool is None:
+            return self._map_dialog(gcmd)
+        chamber = gcmd.get('CHAMBER').upper()
+        if chamber not in ('A', 'B', 'NONE'):
+            raise gcmd.error("vds_sync: CHAMBER must be A, B or NONE")
+        new = dict(self.tool_map)
+        new.pop(tool, None)
+        if chamber != 'NONE':
+            if len([t for t, c in new.items() if c == chamber]) >= SPOOLS_PER_CHAMBER:
+                raise gcmd.error("vds_sync: chamber %s already holds %d spools"
+                                 % (chamber, SPOOLS_PER_CHAMBER))
+            new[tool] = chamber
+        self.tool_map = new
+        if self.printer.lookup_object('save_variables', None) is not None:
+            value = ','.join('%d:%s' % i for i in sorted(new.items()))
+            self.gcode.run_script_from_command(
+                "SAVE_VARIABLE VARIABLE=%s VALUE='\"%s\"'"
+                % (MAP_VARIABLE, value))
+        if gcmd.get_int('DIALOG', 0):
+            return self._map_dialog(gcmd)
+        gcmd.respond_info("VDS: chamber A: tools %s, chamber B: tools %s"
+                          % (self._tools('A') or 'none',
+                             self._tools('B') or 'none'))
+
+    def _map_dialog(self, gcmd):
+        # Klipper prompt dialog, as Z-Mod's own menus (Fluidd / Mainsail)
+        zc = self.printer.lookup_object('zmod_color', None)
+        slots = zc.get_status(self.reactor.monotonic()).get('slots', []) if zc else []
+        materials = {int(s['ID']): s['Material'] for s in slots}
+        tools = sorted(set(materials) | set(self.tool_map)) or [1, 2, 3, 4]
+        out = ["action:prompt_begin VDS: spool location"]
+        for t in tools:
+            current = self.tool_map.get(t, 'NONE')
+            out.append("action:prompt_text Tool %d (%s)"
+                       % (t, materials.get(t, '?')))
+            out.append("action:prompt_button_group_start")
+            for chamber in ('A', 'B', 'NONE'):
+                out.append("action:prompt_button %s|VDS_MAP TOOL=%d CHAMBER=%s"
+                           " DIALOG=1|%s" % (chamber.lower() if chamber == 'NONE'
+                                              else chamber, t, chamber,
+                                              '2E7D32' if chamber == current
+                                              else '616161'))
+            out.append("action:prompt_button_group_end")
+        out.append("action:prompt_footer_button Close|"
+                   "RESPOND TYPE=command MSG=action:prompt_end")
+        out.append("action:prompt_show")
+        for line in out:
+            gcmd.respond_raw("// " + line)
+
     cmd_VDS_AUTO_SYNC_help = "Dry when a chamber's materials change: ENABLE=0|1"
     def cmd_VDS_AUTO_SYNC(self, gcmd):
         self.auto_sync = bool(gcmd.get_int('ENABLE', minval=0, maxval=1))
@@ -671,6 +740,7 @@ class VdsSync:
                 'waiting': self.link.waiting,
                 'version': self.link.version or '',
                 'auto_sync': self.auto_sync,
+                'tools_a': self._tools('A'), 'tools_b': self._tools('B'),
                 'chamber_a': chambers[0], 'chamber_b': chambers[1]}
 
 

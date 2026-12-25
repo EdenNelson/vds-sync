@@ -17,8 +17,9 @@ A Klipper / Z-Mod plugin for the FlashForge VDS filament dryer. It dries each ch
    primary_branch: main
    ```
 2. Creator 5 / 5 Pro: plug the VDS into the printer as usual. The native screen can stay on (see "Shared port" below).
-3. Copy any options you want to change from [vds_sync.cfg](vds_sync.cfg) into `mod_data/user.cfg` under `[vds_sync]`. Tools are numbered 1–4, as on the screen. Before `DISABLE_PLUGIN name=vds_sync`, remove that section again.
-4. If a Klipper update or reinstall removes the module (Klipper reports `Section 'vds_sync' is not a valid config section`), run `ENABLE_PLUGIN name=vds_sync` again.
+3. Run `VDS_MAP` and choose, for each tool, the chamber its spool sits in (A, B, or none if it is not in the dryer). The choice is saved across restarts. Tools are numbered 1–4, as on the screen.
+4. Optional: copy options from [vds_sync.cfg](vds_sync.cfg) into `mod_data/user.cfg` under `[vds_sync]` (presets, auto sync). Before `DISABLE_PLUGIN name=vds_sync`, remove that section again.
+5. If a Klipper update or reinstall removes the module (Klipper reports `Section 'vds_sync' is not a valid config section`), run `ENABLE_PLUGIN name=vds_sync` again.
 
 Vanilla Klipper: put `vds_sync.py` in `klippy/extras/`, then add `[vds_sync]` with `serial:` set to a USB RS-485 adapter.
 
@@ -30,10 +31,12 @@ Vanilla Klipper: put `vds_sync.py` in `klippy/extras/`, then add `[vds_sync]` wi
 | `VDS_START CHAMBER=A\|B\|BOTH TEMP=45..85 TIME=60..2880` | Start drying (TIME in minutes) |
 | `VDS_STOP CHAMBER=A\|B\|BOTH` | Stop drying |
 | `VDS_DEHUMIDIFY CHAMBER=A\|B\|BOTH ENABLE=0\|1` | The dryer's own dehumidify mode: when the chamber is idle and humidity rises above its threshold, the dryer heats that chamber to 50 °C by itself |
+| `VDS_MAP` | Dialog: for each tool, the chamber its spool sits in (A / B / none) |
+| `VDS_MAP TOOL=n CHAMBER=A\|B\|NONE` | Set it from the console or a macro; at most 2 spools per chamber |
 | `VDS_SYNC [CHAMBER=A\|B\|BOTH]` | Start drying from the materials loaded on that chamber's tools |
 | `VDS_AUTO_SYNC ENABLE=0\|1` | Start drying automatically when a chamber's material changes |
 
-The chamber materials are the types set for its tools, whether or not the filament is loaded, because an unloaded spool still sits in the dryer. When a chamber holds different materials, it dries at the lowest preset temperature so that no spool softens. If any material in the chamber has no preset, that chamber is not dried. Add a `preset_<material>` option for it.
+The chamber materials are the types set for the tools mapped to it with `VDS_MAP`, whether or not the filament is loaded, because an unloaded spool still sits in the dryer. When a chamber holds different materials, it dries at the lowest preset temperature so that no spool softens. If any material in the chamber has no preset, that chamber is not dried. Add a `preset_<material>` option for it.
 
 With auto sync, a material change has to be seen 3 times in a row (15 s) before it counts. Nothing starts right after a Klipper restart. If a chamber is already drying when its materials change, you get a message instead.
 
