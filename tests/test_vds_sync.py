@@ -438,7 +438,6 @@ class Printer:
 
 
 class Config:
-    error = ValueError
     def __init__(self, printer, **opts):
         self.printer, self.opts = printer, opts
     def get_printer(self):
@@ -449,11 +448,6 @@ class Config:
         return float(self.opts.get(name, default))
     def getboolean(self, name, default=None):
         return bool(self.opts.get(name, default))
-    def getintlist(self, name, default=None):
-        v = self.opts.get(name)
-        return default if v is None else tuple(int(x) for x in v.split(','))
-    def get_prefix_options(self, prefix):
-        return [k for k in self.opts if k.startswith(prefix)]
 
 
 class KlipperGlueTest(unittest.TestCase):
@@ -465,6 +459,8 @@ class KlipperGlueTest(unittest.TestCase):
         # the host's own processes must not matter (a real firmwareExe runs
         # when the tests run on the printer)
         self.real_pid, vds_sync.firmware_pid = vds_sync.firmware_pid, lambda: None
+        self.real_build, vds_sync.screen_build_ok = (vds_sync.screen_build_ok,
+                                                     lambda path: True)
         self.zc = ZmodColor(['PLA', 'ABS', 'PETG', 'PETG'])
         self.printer = Printer(self.zc)
         self.mod = vds_sync.load_config(Config(
@@ -481,6 +477,7 @@ class KlipperGlueTest(unittest.TestCase):
         self.vds.close()
         vds_sync.STOCK_CONFIG = self.real_stock
         vds_sync.firmware_pid = self.real_pid
+        vds_sync.screen_build_ok = self.real_build
 
     def sent(self):
         return [f.strip() for f in self.vds.received]
@@ -498,24 +495,30 @@ class KlipperGlueTest(unittest.TestCase):
     def test_sync_writes_running_screen(self):
         writes, real = [], (vds_sync.write_screen_materials,
                             vds_sync.screen_build_ok, vds_sync.firmware_pid)
-        vds_sync.write_screen_materials = lambda path, plan: writes.append(
-            (path, dict(plan)))
-        vds_sync.screen_build_ok = lambda pid: pid == 4242
+        vds_sync.write_screen_materials = lambda path, plan, check_only=False: \
+            writes.append((path, dict(plan), check_only))
+        vds_sync.screen_build_ok = lambda path: path in ('/proc/4242/exe',
+                                                         vds_sync.SCREEN_EXE)
         try:
             self.assertIsNone(self.mod._check_screen(4242))
             self.assertIsNone(self.mod._apply(4242, {'B': 'ABS', 'A': 'PETG'}))
-            self.assertEqual(writes, [('/proc/4242/mem', {'A': 'PETG', 'B': 'ABS'})])
-            self.assertEqual(device_materials(self.stock), {'A': 'PETG', 'B': 'ABS'})
+            plan = {'A': 'PETG', 'B': 'ABS'}           # checked, file, written
+            self.assertEqual(writes, [('/proc/4242/mem', plan, True),
+                                      ('/proc/4242/mem', plan, False)])
+            self.assertEqual(device_materials(self.stock), plan)
             self.assertIn('not firmware 2.0.2', self.mod._check_screen(77))
             # a USB adapter while the screen runs: the screen is not frozen
             vds_sync.firmware_pid = lambda: 4242
             self.assertIn('not sharing', self.mod._check_screen(None))
             vds_sync.firmware_pid = lambda: None
-            self.assertIsNone(self.mod._check_screen(None))   # screen off
+            self.assertIsNone(self.mod._check_screen(None))   # screen off, 2.0.2
+            self.mod.screen_checked = None                    # other build on disk
+            vds_sync.screen_build_ok = lambda path: False
+            self.assertIn('not firmware 2.0.2', self.mod._check_screen(None))
             os.remove(self.stock + vds_sync.DEVICE_FILE)
             self.assertIn('pick a material once',
                           self.mod._apply(4242, {'A': 'PLA'}))
-            self.assertEqual(len(writes), 1)
+            self.assertEqual(len(writes), 2)
         finally:
             (vds_sync.write_screen_materials, vds_sync.screen_build_ok,
              vds_sync.firmware_pid) = real
@@ -606,6 +609,35 @@ class KlipperGlueTest(unittest.TestCase):
         self.zc.display = False                        # screen off: zmod names
         self.assertEqual(self.mod._materials(0.), [['PLA'], ['PETG', 'PLA']])
 
+    def test_screen_on_without_filament_json_syncs_nothing(self):
+        # zmod_color's own names are wrong on the C5: never fall back to them
+        self.zc.display = True                       # no filament.json written
+        self.assertIsNone(self.mod._materials(0.))
+        with self.assertRaises(Gcmd.error):
+            self.mod.cmd_VDS_SYNC(Gcmd())
+        self.assertEqual(device_materials(self.stock), {'A': 'PLA', 'B': 'PLA'})
+
+    def test_auto_sync_retries_after_link_failure(self):
+        self.mod.cmd_VDS_AUTO_SYNC(Gcmd(enable=1))
+        self.mod._auto_timer(0.)
+        self.zc.materials[2] = self.zc.materials[3] = 'ABS'
+        real = self.vds._handle
+        self.vds._handle = lambda text: None         # dryer silent once
+        for t in (5., 10., 15.):
+            self.mod._auto_timer(t)
+        self.assertEqual(device_materials(self.stock)['B'], 'PLA')
+        self.vds._handle = real
+        for t in (20., 25., 30.):
+            self.mod._auto_timer(t)
+        self.assertEqual(device_materials(self.stock)['B'], 'ABS')
+
+    def test_serial_required_off_a_creator_5(self):
+        os.remove(self.stock + vds_sync.TABLE_FILE)
+        mod = vds_sync.load_config(Config(Printer(self.zc)))
+        self.assertIsNone(mod.port)      # real Klipper: config error instead
+        mod = vds_sync.load_config(Config(Printer(self.zc), serial='/dev/ttyUSB0'))
+        self.assertEqual(mod.port, '/dev/ttyUSB0')
+
     def test_sync_needs_mapping(self):
         self.mod.tool_map = {3: 'B'}
         self.mod.cmd_VDS_SYNC(Gcmd())                # unmapped A is skipped
@@ -655,8 +687,10 @@ class KlipperGlueTest(unittest.TestCase):
             with self.assertRaises(Gcmd.error):
                 getattr(self.mod, 'cmd_' + cmd)(gcmd)
         self.assertTrue(self.mod._busy())
+        self.mod.busy_until = 0.                   # a busy period over 60 s
+        self.assertTrue(self.mod._busy())
         self.printer.handlers['idle_timeout:ready'](0.)
-        self.assertTrue(self.mod._busy())          # 60 s hold-off after busy
+        self.assertTrue(self.mod._busy())          # 60 s hold-off after it ends
         self.mod.busy_until = 0.
         self.assertFalse(self.mod._busy())
         self.mod.link.owner = None
@@ -681,6 +715,20 @@ class KlipperGlueTest(unittest.TestCase):
             self.mod._auto_timer(t)
         self.assertEqual(device_materials(self.stock)['B'], 'PETG')
         self.assertFalse(any('M10' in f for f in self.sent()))  # never dries
+
+    def test_auto_sync_on_a_load_with_the_same_materials(self):
+        # chamber A: T1 empty, T2 ABS. Someone then picks PETG on the dryer
+        # screen. Loading T1, which the screen restores as ABS, re-syncs A.
+        self.zc.materials[:] = ['ABS', 'ABS', 'PETG', 'PETG']
+        self.zc.empty = {1}
+        self.mod.cmd_VDS_AUTO_SYNC(Gcmd(enable=1))
+        self.mod._auto_timer(0.)
+        vds_sync.write_device_config(self.stock + vds_sync.DEVICE_FILE, {'A': 'PETG'})
+        self.zc.empty = set()                        # T1 loaded
+        for t in (5., 10., 15.):
+            self.mod._auto_timer(t)
+        self.assertEqual(device_materials(self.stock)['A'], 'ABS')
+        self.assertEqual(device_materials(self.stock)['B'], 'PLA')   # untouched
 
     def test_auto_sync_switch_is_saved(self):
         self.assertFalse(self.mod.auto_sync)

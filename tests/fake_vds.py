@@ -1,8 +1,6 @@
-# Fake FlashForge VDS on a pty, following notes/VDS-PROTOCOL.md v0.1
-# (captured traffic + verified firmware behaviour). Test use only.
+# Fake FlashForge VDS on a pty (captured traffic + verified dryer
+# behaviour). Test use only.
 import os, re, select, threading, time, tty
-
-DEFAULTS = [50, 30, 1, 1, 50, 480, 60, 480, 80, 480]
 
 
 class FakeVds:
@@ -12,7 +10,6 @@ class FakeVds:
         self.slave = slave                    # keep open so the pty lives
         tty.setraw(slave)                     # as firmwareExe leaves ttyS3
         self.ch = [self._idle(), self._idle()]
-        self.settings = list(DEFAULTS)
         self.received = []
         self.running = True
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -95,6 +92,4 @@ class FakeVds:
             return 'M14 ok. 0 ' + ''.join(parts)
         if n == 16:
             return 'M16 ok. V1.0.5_2026.10.22_Alpha'
-        if n == 22:
-            return 'M22 ok. ' + ' '.join(map(str, self.settings)) + ' '
-        return None              # M15/M17/M18/M19/M20/M21 not modelled
+        return None              # M15/M17-M22 not modelled
