@@ -13,7 +13,7 @@
 # a material per chamber and fills in that material's recommended drying
 # temperature and time from its own table. VDS_SYNC sets that chamber
 # material from the tools mapped to the chamber. It never starts drying.
-import fcntl, hashlib, logging, os, queue, re, select, signal, struct
+import fcntl, hashlib, json, logging, os, queue, re, select, signal, struct
 import subprocess, termios, threading, time
 
 ALLOWED = ('M10', 'M11', 'M13', 'M14', 'M16')
@@ -39,8 +39,16 @@ SILENT_BACKOFF = 300.            # shared port: wait after the dryer went quiet
 STOCK_CONFIG = '/usr/data/firmwareRes/config/'
 TABLE_FILE = 'filament_drying.conf'   # NAME=temp,minutes,max_temp
 DEVICE_FILE = 'device_config.conf'    # [FILAMENT] A=NAME B=NAME
+TOOLS_FILE = 'filament.json'          # exN_filament_type: index below
 SCREEN_MD5 = 'd78e3568072367128e1c3d1048d52c64'   # firmwareExe 2.0.2
 SCREEN_MATERIAL = {'A': 0x1422230, 'B': 0x1422248}  # std::string in its RAM
+# The screen's tool material types, in its order (firmwareExe 2.0.2).
+# zmod_color uses a shorter list without PAHT-CF, so its names are wrong
+# from index 8 on, and past its end it reports PLA.
+STOCK_TYPES = ('PLA', 'PETG', 'PLA-CF', 'PETG-CF', 'ABS', 'ASA', 'SILK',
+               'PET-CF', 'PAHT-CF', 'S-PAHT', 'S-Multi', 'PA-CF', 'HIPS',
+               'PVA', 'TPU-90A', 'TPU-95A', 'TPU-64D', 'BVOH', 'ASA-CF',
+               'ASA-GF', 'ABS-GF', 'PPA-CF', 'PPS-CF')
 
 M14_RE = re.compile(r'^M14 ok\.\s+\d+\s+A:([\d ]+?)\s+B:([\d ]+?)\s*$')
 M16_RE = re.compile(r'^M16 ok\.\s+(\S+)')
@@ -109,10 +117,13 @@ def choose_material(materials, table):
     # nothing softens; on a tie, the longer time. Names match the stock
     # table ignoring case. Any name not in the table: no choice.
     names = {n.upper(): n for n in table}
-    unknown = [m for m in materials if m.upper() not in names]
+    def key(m):
+        m = m.upper()                       # TPU-90A/95A/64D -> TPU
+        return 'TPU' if m.startswith('TPU-') and m not in names else m
+    unknown = [m for m in materials if key(m) not in names]
     if unknown or not materials:
         return None, unknown
-    return min((names[m.upper()] for m in materials),
+    return min((names[key(m)] for m in materials),
                key=lambda n: (table[n][0], -table[n][1])), []
 
 
@@ -194,12 +205,34 @@ def wait_stopped(pid, timeout=1.):
         time.sleep(0.01)
 
 
-def loaded_materials(slots):
+def loaded_materials(slots, stock=None):
     # zmod_color slots -> {tool: material} for tools with filament loaded.
     # An empty tool keeps its last material (the screen shows it as "/"):
-    # it counts as nothing, as does an unset material ("?").
-    return {int(s['ID']): s['Material'].upper() for s in slots
-            if s.get('hasFilament') and s.get('Material') not in (None, '', '?')}
+    # it counts as nothing, as does an unset material ("?"). With the
+    # screen's own filament.json (stock), its type index names the material.
+    out = {}
+    for s in slots:
+        tool, name = int(s['ID']), s.get('Material')
+        if stock is not None:
+            idx = stock.get('ex%d_filament_type' % (tool - 1))
+            name = (STOCK_TYPES[idx] if isinstance(idx, int)
+                    and 0 <= idx < len(STOCK_TYPES) else 'type %s' % (idx,))
+        if s.get('hasFilament') and name not in (None, '', '?'):
+            out[tool] = name.upper()
+    return out
+
+
+def read_stock_tools(zc):
+    # The screen's tool materials, when the screen is on
+    if not getattr(zc, 'display', False):
+        return None
+    try:
+        with open(STOCK_CONFIG + TOOLS_FILE) as f:
+            # a JSON object followed by a C comment the screen appends
+            data = json.JSONDecoder().raw_decode(f.read().lstrip())[0]
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def firmware_pid():
@@ -673,7 +706,7 @@ class VdsSync:
         slots = zc.get_status(eventtime).get('slots') or []
         if not slots:
             return None
-        types = loaded_materials(slots)
+        types = loaded_materials(slots, read_stock_tools(zc))
         return [sorted(set(types[t] for t in self._tools(name) if t in types))
                 for name in 'AB']
 
@@ -902,7 +935,7 @@ class VdsSync:
         # Klipper prompt dialog, as Z-Mod's own menus (Fluidd / Mainsail)
         zc = self.printer.lookup_object('zmod_color', None)
         slots = zc.get_status(self.reactor.monotonic()).get('slots', []) if zc else []
-        loaded = loaded_materials(slots)
+        loaded = loaded_materials(slots, read_stock_tools(zc)) if zc else {}
         materials = {int(s['ID']): loaded.get(int(s['ID']), 'empty')
                      for s in slots}
         tools = sorted(set(materials) | set(self.tool_map)) or [1, 2, 3, 4]

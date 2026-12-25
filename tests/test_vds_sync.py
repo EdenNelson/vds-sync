@@ -11,6 +11,9 @@ PLA=45,480,55
 PETG=65,480,75
 ABS=80,720,85
 PVA-LOW=50,720,85
+TPU=70,720,80
+ASA-CF=85,720,85
+PAHT-CF=80,720,85
 BROKEN=80,720
 Other=50,480,85
 """
@@ -70,6 +73,7 @@ class ProtocolTest(unittest.TestCase):
         # equal temperature: the longer time; names ignore case
         self.assertEqual(choose(['pla', 'PVA-LOW'], table), ('PVA-LOW', []))
         self.assertEqual(choose(['other'], table), ('Other', []))
+        self.assertEqual(choose(['TPU-95A', 'ASA-CF'], table), ('TPU', []))
         # one unknown spool: no choice for the chamber
         self.assertEqual(choose(['ABS', 'X'], table), (None, ['X']))
         self.assertEqual(choose([], table), (None, []))
@@ -580,6 +584,27 @@ class KlipperGlueTest(unittest.TestCase):
         self.mod.cmd_VDS_MAP(gcmd)
         self.assertIn("Tool 1 (empty)", "\n".join(gcmd.messages))
         self.assertIn("Tool 2 (ABS)", "\n".join(gcmd.messages))
+
+    def test_screen_tool_types_win_over_zmod_names(self):
+        # zmod_color names the screen's type 18 (ASA-CF) as PLA, and type 8
+        # (PAHT-CF) as S-PAHT; with the screen on, filament.json decides
+        self.zc.display = True
+        with open(self.stock + vds_sync.TOOLS_FILE, 'w') as f:
+            f.write('{"ex0_filament_type": 18, "ex1_filament_type": 8, '
+                    '"ex2_filament_type": 1, "ex3_filament_type": 99}\n'
+                    '/* Printer Filament Config  vector<uint32_t> x = {1,2} */\n')
+        self.zc.materials[:] = ['PLA', 'S-PAHT', 'PETG', 'PLA']
+        self.zc.empty = {2}
+        self.assertEqual(self.mod._materials(0.), [['ASA-CF'], ['PETG', 'TYPE 99']])
+        with self.assertRaises(Gcmd.error) as cm:      # unknown index: B refused
+            self.mod.cmd_VDS_SYNC(Gcmd())
+        self.assertIn('TYPE 99 not in the stock material table', str(cm.exception))
+        self.assertEqual(device_materials(self.stock), {'A': 'ASA-CF', 'B': 'PLA'})
+        gcmd = Gcmd()
+        self.mod.cmd_VDS_MAP(gcmd)
+        self.assertIn("Tool 1 (ASA-CF)", "\n".join(gcmd.messages))
+        self.zc.display = False                        # screen off: zmod names
+        self.assertEqual(self.mod._materials(0.), [['PLA'], ['PETG', 'PLA']])
 
     def test_sync_needs_mapping(self):
         self.mod.tool_map = {3: 'B'}
