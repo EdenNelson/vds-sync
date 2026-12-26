@@ -8,5 +8,8 @@ if [ -f /ZMOD ]; then
 fi
 
 rm -f /usr/data/zmod/klipper/klippy/extras/vds_sync.py /usr/prog/klipper/klippy/extras/vds_sync.py /opt/klipper/klippy/extras/vds_sync.py
+for d in /usr/data/zmod/klipper /usr/prog/klipper /opt/klipper; do
+    [ -f $d/.git/info/exclude ] && sed -i '\|^/klippy/extras/vds_sync\.py$|d' $d/.git/info/exclude
+done
 
 echo "vds_sync uninstalled"
