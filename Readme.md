@@ -20,11 +20,15 @@ Made for the Creator 5 / 5 Pro with Z-Mod and the stock screen. Tested on a Crea
 - `VDS_MAP` from the console and as a dialog, the 2-spools-per-chamber limit, the auto sync button
 - `VDS_SYNC` and auto sync: chamber materials set on the stock screen and shown on its chamber pages and in Dual Dry; empty tools ignored; materials past Z-Mod's list (ASA-CF, BVOH) named correctly; a sync refused while chambers were drying, and while the printer was busy after a restart
 
+### Tested on the printer (screen off, `DISPLAY_OFF`)
+
+- Exclusive port use, `VDS_STATUS`, `VDS_START` / `VDS_STOP`, `VDS_DEHUMIDIFY` off and on
+- `VDS_SYNC` (writes `device_config.conf` only; the stock screen loads it at its next start) and auto sync after a material change made with Z-Mod's `CHANGE_ZCOLOR`
+- Stop on a Klipper shutdown (`M112`) with a chamber running
+
 ### Not tested on the printer yet
 
-- Screen off (`DISPLAY_OFF`) and a USB RS-485 adapter
-- `VDS_DEHUMIDIFY`
-- Stopping the dryer on a Klipper shutdown (`M112`)
+- A USB RS-485 adapter
 - Behaviour during a print (the "printer busy" refusal was seen only after a restart)
 - Vanilla Klipper
 
