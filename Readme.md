@@ -88,6 +88,7 @@ With the screen off (`DISPLAY_OFF`), or with a USB RS-485 adapter (`serial: /dev
 - The dryer has its own protections: over-temperature, sensor faults, the fan check and a watchdog. It keeps running when Klipper restarts (`RESTART`, `FIRMWARE_RESTART`) or loses the link, so use `VDS_STOP` to stop it. On a Klipper shutdown (an error or `M112`), the plugin stops both chambers if the link still works. `VDS_STOP` works in shutdown state too.
 - The temperature the dryer reports is a display value. It reads exactly the target when within ±2 °C, so do not use it as a safety check.
 - The dryer accepts only 45–85 °C and 60–2880 minutes. It ignores anything else silently, and the plugin rejects such values before sending them.
+- One master per dryer: the dryer's RS-485 bus takes one controller. Don't connect another controller (for example an ESPHome board) to a VDS that is plugged into the printer.
 - The plugin only ever sends status, version, start, stop and dehumidify commands. It never sends commands that change dryer firmware or factory settings.
 
 ## Tests
