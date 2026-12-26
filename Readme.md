@@ -30,7 +30,7 @@ Made for the Creator 5 / 5 Pro with Z-Mod and the stock screen. Tested on a Crea
 
 - A USB RS-485 adapter
 - Behaviour during a print (the "printer busy" refusal was seen only after a restart)
-- Vanilla Klipper
+- Vanilla Klipper: not tested, and no test is planned. Reports are welcome.
 
 ## Z-Mod
 
@@ -49,7 +49,7 @@ Made for the Creator 5 / 5 Pro with Z-Mod and the stock screen. Tested on a Crea
 4. Optional: copy options from [vds_sync.cfg](vds_sync.cfg) into `mod_data/user.cfg` under `[vds_sync]`. Once `VDS_AUTO_SYNC` or the dialog button has been used, the saved switch wins over `auto_sync:`. Before `DISABLE_PLUGIN name=vds_sync`, remove that section again.
 5. If a Klipper update or reinstall removes the module (Klipper reports `Section 'vds_sync' is not a valid config section`), run `ENABLE_PLUGIN name=vds_sync` again.
 
-Vanilla Klipper: put `vds_sync.py` in `klippy/extras/`, then add `[vds_sync]` with `serial:` set to a USB RS-485 adapter. `VDS_SYNC` needs the Creator 5 stock screen and reports an error without it.
+Vanilla Klipper (untested): put `vds_sync.py` in `klippy/extras/`, then add `[vds_sync]` with `serial:` set to a USB RS-485 adapter. `VDS_SYNC` needs the Creator 5 stock screen and reports an error without it.
 
 ## Commands
 
