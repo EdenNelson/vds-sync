@@ -33,6 +33,8 @@ SPOOLS_PER_CHAMBER = 2
 MAP_VARIABLE = 'vds_tool_chambers'   # save_variables: "1:A,2:A,3:B"
 AUTO_VARIABLE = 'vds_auto_sync'      # save_variables: 0 / 1
 BUSY_HOLD = 60.                  # seconds after the toolhead was busy
+LINK_NOT_READY, PRINTER_BUSY = 'dryer link not ready', 'printer busy'
+TRANSIENT = (LINK_NOT_READY, PRINTER_BUSY)   # a sync is tried again later
 SILENT_BACKOFF = 300.            # shared port: wait after the dryer went quiet
 
 # Stock screen (Creator 5 Pro firmware 2.0.2) chamber material
@@ -60,8 +62,8 @@ SCREEN_BUILDS = {
 }
 CHAMBER_OFFSET = {'A': 0, 'B': 0x18}
 # The screen's tool material types, in its order (firmwareExe 2.0.2).
-# zmod_color uses a shorter list without PAHT-CF, so its names are wrong
-# from index 8 on, and past its end it reports PLA.
+# zmod_color before Z-Mod 1.7.9 used a shorter list without PAHT-CF, so its
+# names were wrong from index 8 on, and past its end it reported PLA.
 STOCK_TYPES = ('PLA', 'PETG', 'PLA-CF', 'PETG-CF', 'ABS', 'ASA', 'SILK',
                'PET-CF', 'PAHT-CF', 'S-PAHT', 'S-Multi', 'PA-CF', 'HIPS',
                'PVA', 'TPU-90A', 'TPU-95A', 'TPU-64D', 'BVOH', 'ASA-CF',
@@ -112,7 +114,7 @@ def parse_m14(line):
 def load_table(path):
     # Parsed and clamped as firmwareExe does when it boots
     table = {}
-    with open(path, encoding='utf-8') as f:
+    with open(path, encoding='utf-8', errors='replace') as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith('#') or '=' not in line:
@@ -251,7 +253,7 @@ def read_stock_tools(zc):
             data = json.JSONDecoder().raw_decode(f.read().lstrip())[0]
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return {}                   # no data; zmod_color names are wrong
+        return {}                   # no data; older zmod_color names are wrong
 
 
 def firmware_pid():
@@ -333,7 +335,7 @@ class VdsLink:
                     return 'ok'
             if owner is not None:
                 if not self.may_freeze():
-                    result = 'printer busy'
+                    result = PRINTER_BUSY
                     return 'busy'
                 self.signal(owner, signal.SIGSTOP)
                 frozen = True
@@ -497,7 +499,8 @@ class VdsLink:
                 # its last poll or command may still be answered (~220 ms)
                 saved = self._settle(0.3)
                 lines = saved.split(b'\n')
-                if lines[-1] or any(l and not l.startswith(b'M14 ok')
+                if lines[-1] or any(l and parse_m14(l.decode('ascii', 'replace')
+                                                    .strip()) is None
                                     for l in lines[:-1]):
                     # not plain status traffic (a VDS tab command, a dryer
                     # firmware update...): write nothing
@@ -796,7 +799,7 @@ class VdsSync:
 
     def _sync(self, idxs, materials):
         """Set each chamber's material on the stock screen. Returns
-        (lines for changed chambers, errors, retry: the link failed)."""
+        (lines for changed chambers, errors, retry: the link or printer was busy)."""
         try:
             table = load_table(STOCK_CONFIG + TABLE_FILE)
         except OSError as e:
@@ -833,12 +836,15 @@ class VdsSync:
         if plan:
             error = self._run_frozen(lambda pid: self._apply(pid, plan))
             if error:
+                # only a busy printer or link is worth another try
                 return [], errors + ["chambers %s not changed: %s"
-                                     % (', '.join(sorted(plan)), error)], True
+                                     % (', '.join(sorted(plan)), error)], \
+                    error in TRANSIENT
             self.synced.update(plan)
         return done, errors, False
 
     def _run_frozen(self, fn):
+        # Returns None, an error from fn or prepare, or one of TRANSIENT
         completion = self.reactor.completion()
         def done(result):
             self.reactor.register_async_callback(
@@ -846,7 +852,7 @@ class VdsSync:
         self.link.request_frozen(fn, done, self._check_screen)
         reply = completion.wait(self.reactor.monotonic() + 5.)
         if reply is None:
-            return 'dryer link not ready'
+            return LINK_NOT_READY
         return reply[1]
 
     def _check_screen(self, pid):

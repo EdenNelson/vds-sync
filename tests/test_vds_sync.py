@@ -217,6 +217,7 @@ class SharedLinkTest(unittest.TestCase):
                                      may_freeze=lambda: self.freeze_ok)
         self.link.signal = self.fake_signal
         self.link.wait_stopped = lambda pid: None
+        self.link._start_guard = lambda owner: None   # no real kill -CONT
         self.link.start()
 
     def fake_signal(self, pid, sig):
@@ -274,12 +275,11 @@ class SharedLinkTest(unittest.TestCase):
         self.assertEqual(self.vds.ch[0]['state'], 0)
         self.assertIn('busy', self.link.waiting)
 
-    def test_foreign_traffic_writes_nothing(self):
+    def foreign_traffic_writes_nothing(self, traffic):
         self.call("M11 C0")
         self.freeze_ok = False              # quiesce background polls
         time.sleep(0.5)
-        # the stock VDS tab just sent M13: its reply lands in our freeze
-        self.on_stop = lambda: os.write(self.vds.master, b'M13 ok.\r\n')
+        self.on_stop = lambda: os.write(self.vds.master, traffic)
         frames = len(self.vds.received)
         self.freeze_ok = True
         self.assertIsNone(self.call("M10 C0 L50 S60"))
@@ -287,6 +287,14 @@ class SharedLinkTest(unittest.TestCase):
         self.assertEqual(len(self.vds.received), frames)    # nothing written
         self.assertEqual(self.vds.ch[0]['state'], 0)
         self.assert_balanced()
+
+    def test_foreign_traffic_writes_nothing(self):
+        # the stock VDS tab just sent M13: its reply lands in our freeze
+        self.foreign_traffic_writes_nothing(b'M13 ok.\r\n')
+
+    def test_bootloader_reply_writes_nothing(self):
+        # a dryer in its bootloader (firmware update) answers M14 like this
+        self.foreign_traffic_writes_nothing(b'M14 ok.Boot\r\n')
 
     @unittest.skipUnless(os.geteuid() == 0, "TIOCSTI needs root")
     def test_bytes_returned_to_firmware_exe(self):
@@ -598,8 +606,9 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertIn("Tool 2 (ABS)", "\n".join(gcmd.messages))
 
     def test_screen_tool_types_win_over_zmod_names(self):
-        # zmod_color names the screen's type 18 (ASA-CF) as PLA, and type 8
-        # (PAHT-CF) as S-PAHT; with the screen on, filament.json decides
+        # zmod_color before Z-Mod 1.7.9 names the screen's type 18 (ASA-CF)
+        # as PLA, and type 8 (PAHT-CF) as S-PAHT; with the screen on,
+        # filament.json decides
         self.zc.display = True
         with open(self.stock + vds_sync.TOOLS_FILE, 'w') as f:
             f.write('{"ex0_filament_type": 18, "ex1_filament_type": 8, '
@@ -619,7 +628,7 @@ class KlipperGlueTest(unittest.TestCase):
         self.assertEqual(self.mod._materials(0.), [['PLA'], ['PETG', 'PLA']])
 
     def test_screen_on_without_filament_json_syncs_nothing(self):
-        # zmod_color's own names are wrong on the C5: never fall back to them
+        # older zmod_color names are wrong on the C5: never fall back to them
         self.zc.display = True                       # no filament.json written
         self.assertIsNone(self.mod._materials(0.))
         with self.assertRaises(Gcmd.error):
@@ -639,6 +648,18 @@ class KlipperGlueTest(unittest.TestCase):
         for t in (20., 25., 30.):
             self.mod._auto_timer(t)
         self.assertEqual(device_materials(self.stock)['B'], 'ABS')
+
+    def test_auto_sync_reports_a_lasting_error_once(self):
+        vds_sync.screen_md5 = lambda path: 'f' * 32      # unknown screen build
+        self.mod.cmd_VDS_AUTO_SYNC(Gcmd(enable=1))
+        self.mod._auto_timer(0.)
+        self.zc.materials[2] = self.zc.materials[3] = 'ABS'
+        for t in range(5, 95, 5):
+            self.mod._auto_timer(float(t))
+        refused = [m for m in self.printer.commands.get('_messages', [])
+                   if 'not supported' in m]
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(device_materials(self.stock)['B'], 'PLA')
 
     def test_serial_required_off_a_creator_5(self):
         os.remove(self.stock + vds_sync.TABLE_FILE)
@@ -684,11 +705,16 @@ class KlipperGlueTest(unittest.TestCase):
         with self.assertRaises(Gcmd.error):
             self.mod.cmd_VDS_START(Gcmd(chamber='A', temp=90, time=60))
         self.vds.ch[0]['faults'][2] = 1                        # latched over-temp
-        with self.assertRaises(Gcmd.error):
+        with self.assertRaises(Gcmd.error) as cm:
             self.mod.cmd_VDS_START(Gcmd(chamber='A', temp=50, time=60))
+        self.assertIn('did not start', str(cm.exception))
 
     def test_busy_printer_blocks_shared_port(self):
-        self.mod.link.owner = 4242                 # pretend firmwareExe shares
+        link = self.mod.link                       # pretend firmwareExe shares
+        link.signal = lambda pid, sig: None
+        link._start_guard = lambda owner: None
+        link.find_owner = lambda: 4242
+        link.owner = 4242
         self.printer.handlers['idle_timeout:printing'](0.)
         self.mod.cmd_VDS_STATUS(Gcmd())            # cached status still works
         for cmd, gcmd in (('VDS_STOP', Gcmd(chamber='A')),

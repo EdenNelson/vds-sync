@@ -18,7 +18,7 @@ Made for the Creator 5 / 5 Pro with Z-Mod and the stock screen. Tested on a Crea
 
 - `VDS_STATUS`, `VDS_START`, `VDS_STOP`, with the stock screen sharing the port
 - `VDS_MAP` from the console and as a dialog, the 2-spools-per-chamber limit, the auto sync button
-- `VDS_SYNC` and auto sync: chamber materials set on the stock screen and shown on its chamber pages and in Dual Dry; empty tools ignored; materials past Z-Mod's list (ASA-CF, BVOH) named correctly; a sync refused while chambers were drying, and while the printer was busy after a restart
+- `VDS_SYNC` and auto sync: chamber materials set on the stock screen and shown on its chamber pages and in Dual Dry; empty tools ignored; PAHT-CF, ASA-CF and BVOH named correctly; a sync refused while chambers were drying, and while the printer was busy after a restart
 
 ### Tested on the printer (screen off, `DISPLAY_OFF`)
 
@@ -34,20 +34,21 @@ Made for the Creator 5 / 5 Pro with Z-Mod and the stock screen. Tested on a Crea
 
 ## Z-Mod
 
-1. Until vds_sync is in the Z-Mod plugin catalog, add it to `mod_data/user.moonraker.conf`, then run `ENABLE_PLUGIN name=vds_sync`:
+1. Run `PLUGINS` and turn on vds_sync. If your Z-Mod's plugin list doesn't have it yet, add this to `mod_data/user.moonraker.conf` and run `ENABLE_PLUGIN name=vds_sync` instead (if you later turn it on from `PLUGINS`, delete this block first):
    ```ini
    [update_manager vds_sync]
    type: git_repo
-   channel: dev
+   channel: stable
    path: /root/printer_data/config/mod_data/plugins/vds_sync
    origin: https://github.com/EdenNelson/vds-sync.git
    is_system_service: False
    primary_branch: main
    ```
+   Updates come as tagged releases through the update manager. After an update, restart Klipper (`FIRMWARE_RESTART`, not while printing) to load the new version.
 2. Creator 5 / 5 Pro: plug the VDS into the printer as usual. The native screen can stay on (see "Shared port" below).
 3. Run `VDS_MAP` and choose, for each tool, the chamber its spool sits in (A, B, or none if it is not in the dryer). The choice is saved across restarts. Tools are numbered 1–4, as on the screen.
 4. Optional: copy options from [vds_sync.cfg](vds_sync.cfg) into `mod_data/user.cfg` under `[vds_sync]`. Once `VDS_AUTO_SYNC` or the dialog button has been used, the saved switch wins over `auto_sync:`. Before `DISABLE_PLUGIN name=vds_sync`, remove that section again.
-5. If a Klipper update or reinstall removes the module (Klipper reports `Section 'vds_sync' is not a valid config section`), run `ENABLE_PLUGIN name=vds_sync` again.
+5. If a Klipper reinstall removes the module, Klipper stops with `Section 'vds_sync' is not a valid config section` and runs no macros until the config loads. In the Fluidd / Mainsail config editor, delete the `[include plugins/vds_sync/vds_sync.cfg]` line from `mod_data/plugins.cfg` and any `[vds_sync]` section from `mod_data/user.cfg`, restart Klipper, then run `ENABLE_PLUGIN name=vds_sync` again.
 
 Vanilla Klipper (untested): put `vds_sync.py` in `klippy/extras/`, then add `[vds_sync]` with `serial:` set to a USB RS-485 adapter. `VDS_SYNC` needs the Creator 5 stock screen and reports an error without it.
 
@@ -64,9 +65,9 @@ Vanilla Klipper (untested): put `vds_sync.py` in `klippy/extras/`, then add `[vd
 | `VDS_SYNC [CHAMBER=A\|B\|BOTH]` | Set the screen's chamber material from that chamber's tools (default: every chamber with tools mapped). Does not start drying |
 | `VDS_AUTO_SYNC ENABLE=0\|1` | On/off switch (saved): sync a chamber by itself when its tools' materials change. Also a button in the `VDS_MAP` dialog |
 
-A chamber's materials are the types of the tools mapped to it with `VDS_MAP` that have filament loaded. With the screen on, the types are read from the screen's own `filament.json` with the screen's material list, because Z-Mod's `zmod_color` names materials from PAHT-CF onwards wrongly on the Creator 5. With the screen off, the names come from `zmod_color`, so until Z-Mod is fixed, materials from PAHT-CF onwards are named wrongly there. An empty tool (shown as "/" on the screen) counts as nothing, and a chamber with no loaded tools is not changed. The temperature and time come from the screen's own table (`/usr/data/firmwareRes/config/filament_drying.conf`, edited when you change a material's values on the screen). When a chamber holds different materials, the one with the lowest drying temperature is chosen so that no spool softens; on a tie, the longer time. A chamber with a material that is not in the table is not changed. A chamber that is drying is not changed either, as on the screen.
+A chamber's materials are the types of the tools mapped to it with `VDS_MAP` that have filament loaded. With the screen on, the types are read from the screen's own `filament.json` with the screen's material list. With the screen off, they come from Z-Mod's `zmod_color`, which named materials from PAHT-CF onwards wrongly on the Creator 5 before Z-Mod 1.7.9; use 1.7.9 or later with the screen off. An empty tool (shown as "/" on the screen) counts as nothing, and a chamber with no loaded tools is not changed. The temperature and time come from the screen's own table (`/usr/data/firmwareRes/config/filament_drying.conf`, edited when you change a material's values on the screen). When a chamber holds different materials, the one with the lowest drying temperature is chosen so that no spool softens; on a tie, the longer time. A chamber with a material that is not in the table is not changed. A chamber that is drying is not changed either, as on the screen.
 
-Auto sync acts once per change: a filament load or unload, or a material change, on any tool mapped to a chamber. Loading filament counts even when the chamber's materials look the same, because the screen gives a loaded tool its last material; if that is wrong, set the right one on the screen and auto sync runs again. A change has to be seen in 3 checks 5 s apart (10–15 s) before it counts. With the screen sharing the port, it waits until the printer is idle, and a sync that fails because the dryer link was busy is tried again. A material you pick on the screen afterwards is kept. Nothing is synced right after a Klipper restart.
+Auto sync acts once per change: a filament load or unload, or a material change, on any tool mapped to a chamber, or a `VDS_MAP` change that leaves a loaded tool in the chamber. Loading filament counts even when the chamber's materials look the same, because the screen gives a loaded tool its last material; if that is wrong, set the right one on the screen and auto sync runs again. A change has to be seen in 3 checks 5 s apart (10–15 s) before it counts. With the screen sharing the port, it waits until the printer is idle, and a sync that fails because the printer or the dryer link was busy is tried again. Other errors (for example an unsupported screen build) are reported once per change. A material you pick on the screen afterwards is kept. Nothing is synced right after a Klipper restart.
 
 The screen shows the synced material, with its temperature and time, the next time a VDS page is opened (the chamber pages and Dual Dry); if one was open during the sync, leave it and open it again. Pick a material once on the screen before the first sync (that creates `device_config.conf`).
 
@@ -97,7 +98,7 @@ With the screen off (`DISPLAY_OFF`), or with a USB RS-485 adapter (`serial: /dev
 
 ## Tests
 
-`python3 -m unittest discover -s tests` uses a simulated dryer, so no printer or dryer is needed.
+`python3 -m unittest discover -s tests` uses a simulated dryer, so no printer or dryer is needed. One test (bytes returned to the stock program) needs root and is skipped otherwise; it passes on the printer.
 
 ## License
 

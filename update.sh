@@ -11,4 +11,8 @@ rm -f /usr/data/zmod/klipper/klippy/extras/vds_sync.py /usr/prog/klipper/klippy/
 [ -d /usr/data/zmod/klipper/klippy/extras ] && ln -s ${MOD_CONF}/mod_data/plugins/vds_sync/vds_sync.py /usr/data/zmod/klipper/klippy/extras
 [ -d /usr/prog/klipper/klippy/extras ] && ln -s ${MOD_CONF}/mod_data/plugins/vds_sync/vds_sync.py /usr/prog/klipper/klippy/extras
 [ -d /opt/klipper/klippy/extras ] && ln -s ${MOD_CONF}/mod_data/plugins/vds_sync/vds_sync.py /opt/klipper/klippy/extras
-exit 0
+for d in /usr/data/zmod/klipper /usr/prog/klipper /opt/klipper; do
+    [ -L $d/klippy/extras/vds_sync.py ] && exit 0
+done
+echo "vds_sync: no klippy/extras found, module not linked"
+exit 1
