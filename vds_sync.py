@@ -35,6 +35,8 @@ AUTO_VARIABLE = 'vds_auto_sync'      # save_variables: 0 / 1
 BUSY_HOLD = 60.                  # seconds after the toolhead was busy
 LINK_NOT_READY, PRINTER_BUSY = 'dryer link not ready', 'printer busy'
 TRANSIENT = (LINK_NOT_READY, PRINTER_BUSY)   # a sync is tried again later
+NO_GUARD = 'resume guard not running'
+STARTED_WAIT = 5.                # seconds more for a request already started
 SILENT_BACKOFF = 300.            # shared port: wait after the dryer went quiet
 
 # Stock screen (Creator 5 Pro firmware 2.0.2) chamber material
@@ -273,6 +275,26 @@ def firmware_pid():
     return None
 
 
+class Ticket:
+    """A queued request: the caller may cancel it until the worker starts
+    it. A request reported as failed is then never sent afterwards."""
+    def __init__(self):
+        self.lock, self.state = threading.Lock(), 'queued'
+
+    def cancel(self):
+        with self.lock:
+            if self.state == 'queued':
+                self.state = 'cancelled'
+            return self.state == 'cancelled'
+
+    def begin(self):
+        with self.lock:
+            if self.state == 'cancelled':
+                return False
+            self.state = 'started'
+            return True
+
+
 class VdsLink:
     """Owns the serial port in a worker thread; one command at a time.
 
@@ -291,6 +313,7 @@ class VdsLink:
         self.wait_stopped = wait_stopped
         self.may_freeze = may_freeze or (lambda: True)  # False while busy
         self.guard = None                # resumes firmwareExe if we die
+        self.guard_failed = False
         self.push_back_ok = True
         self.requests = queue.Queue()
         self.stopping = threading.Event()
@@ -308,23 +331,31 @@ class VdsLink:
         self.thread.start()
 
     def stop(self):
+        # Requests already queued (the STOP from a klippy shutdown) still go
+        # out: the worker ends at the sentinel, then releases port and guard
         self.stopping.set()
         self.requests.put(None)
         if self.thread is not None:
-            self.thread.join(2.)
+            self.thread.join(2 * STARTED_WAIT)
+            if self.thread.is_alive():
+                return                  # it closes everything when done
         self._close()
 
     def request(self, line, done):
         if line.split()[0] not in ALLOWED:
             raise ValueError("command not allowed: %s" % (line,))
-        self.requests.put((line, done))
+        ticket = Ticket()
+        self.requests.put((line, done, ticket))
+        return ticket
 
     def request_frozen(self, fn, done, prepare=None):
         # In the worker: prepare(pid) first, then fn(pid) with firmwareExe
         # stopped (pid None when it is not running). done(('ran', error or
         # None)) when it ran or was refused; done(None) when the request was
         # dropped (link reset) and nothing ran.
-        self.requests.put((fn, done, prepare))
+        ticket = Ticket()
+        self.requests.put((fn, done, prepare, ticket))
+        return ticket
 
     def _frozen_call(self, fn, done, prepare=None):
         owner, frozen, result = self.owner, False, None
@@ -337,6 +368,9 @@ class VdsLink:
                 if not self.may_freeze():
                     result = PRINTER_BUSY
                     return 'busy'
+                if not self._guard_ok(owner):
+                    result = NO_GUARD
+                    return 'noguard'
                 self.signal(owner, signal.SIGSTOP)
                 frozen = True
                 self.wait_stopped(owner)
@@ -349,7 +383,18 @@ class VdsLink:
         finally:
             if frozen:
                 self._resume(owner)
+            self.waiting = self._reason('noguard' if result == NO_GUARD
+                                        else 'busy' if result == PRINTER_BUSY
+                                        else 'ok')
             done(('ran', result))
+
+    @staticmethod
+    def _reason(result):
+        return {'busy': 'printer busy, dryer link paused',
+                'foreign': 'stock screen is talking to the dryer',
+                'noguard': NO_GUARD + ', dryer link paused',
+                'nostop': 'stock screen did not stop, dryer link paused',
+                }.get(result, '')
 
     def _resume(self, pid):
         if pid is not None:
@@ -385,6 +430,13 @@ class VdsLink:
         if owner is not None:
             self._start_guard(owner)
 
+    def _guard_ok(self, owner):
+        # firmwareExe is only ever stopped while the guard runs: without it
+        # a killed Klipper would leave the stock screen frozen
+        if self.guard is None or self.guard.poll() is not None:
+            self._start_guard(owner)
+        return self.guard is not None and self.guard.poll() is None
+
     def _start_guard(self, owner):
         # SIGTERM/SIGKILL of Klipper skips every finally: a child shell
         # sends SIGCONT as soon as our end of its stdin pipe closes.
@@ -394,8 +446,12 @@ class VdsLink:
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, close_fds=True)
         except OSError:
-            logging.exception("vds_sync: cannot start resume guard")
+            if not self.guard_failed:   # logged once, retried every 5 s
+                logging.exception("vds_sync: cannot start resume guard")
+            self.guard_failed = True
             self.guard = None
+            return
+        self.guard_failed = False
 
     def _close(self):
         if self.guard is not None:
@@ -485,8 +541,8 @@ class VdsLink:
             logging.info("vds_sync: cannot return bytes to firmwareExe: %s", e)
 
     def _exchange(self, line, done):
-        """Returns 'ok', 'busy' or 'foreign'. done() is called exactly once
-        when given, after firmwareExe has been resumed."""
+        """Returns 'ok', 'busy', 'noguard', 'nostop' or 'foreign'. done() is
+        called exactly once when given, after firmwareExe has been resumed."""
         owner, frozen, saved = self.owner, False, b''
         reply, result = None, 'ok'
         try:
@@ -494,8 +550,18 @@ class VdsLink:
                 if not self.may_freeze():
                     result = 'busy'
                     return result
+                if not self._guard_ok(owner):
+                    result = 'noguard'
+                    self.on_status(None)        # no status without freezing
+                    return result
                 self.signal(owner, signal.SIGSTOP)
                 frozen = True
+                try:
+                    self.wait_stopped(owner)
+                except OSError as e:
+                    logging.info("vds_sync: %s", e)
+                    result = 'nostop'           # still running: write nothing
+                    return result
                 # its last poll or command may still be answered (~220 ms)
                 saved = self._settle(0.3)
                 lines = saved.split(b'\n')
@@ -505,6 +571,16 @@ class VdsLink:
                     # not plain status traffic (a VDS tab command, a dryer
                     # firmware update...): write nothing
                     result = 'foreign'
+                    return result
+                # the guard sends SIGCONT when it exits: it must still run,
+                # and firmwareExe must still be stopped, before we write
+                if self.guard is None or self.guard.poll() is not None:
+                    result = 'noguard'
+                    return result
+                try:
+                    self.wait_stopped(owner, 0.)
+                except OSError:
+                    result = 'nostop'
                     return result
             if done is not None:
                 if owner is not None and not self.may_freeze():
@@ -518,14 +594,15 @@ class VdsLink:
             try:
                 if frozen:
                     try:
-                        if result != 'foreign':
+                        if result not in ('foreign', 'nostop', 'noguard'):
                             self._drain(0.02)   # nothing of ours left for it
                     finally:
                         self._push_back(saved)
             finally:
                 if frozen:
                     self._resume(owner)
-                if done is not None:
+                self.waiting = self._reason(result)  # before done() wakes
+                if done is not None:                 # the caller
                     done(reply)
 
     def _fail_pending(self):
@@ -551,9 +628,10 @@ class VdsLink:
 
     def _run(self):
         next_poll = 0.
-        while not self.stopping.is_set():
+        while True:
             if self.fd is None and not self._connect():
-                self.stopping.wait(5.)
+                if self.stopping.wait(5.):
+                    break
                 continue
             try:
                 item = self.requests.get(
@@ -569,29 +647,30 @@ class VdsLink:
                 if done is not None:
                     done(None)
                 continue
+            if item and not item[-1].begin():
+                continue                # the caller gave up: never sent
             result = 'error'
             try:
                 if item and callable(item[0]):
-                    result = self._frozen_call(*item)
+                    result = self._frozen_call(*item[:3])
                 else:
                     result = self._exchange(item[0] if item else None, done)
             except Exception:
                 logging.exception("vds_sync: serial error on %s", self.port)
                 self._close()
                 self.on_status(None)
-            self.waiting = {'busy': 'printer busy, dryer link paused',
-                            'foreign': 'stock screen is talking to the dryer',
-                            }.get(result, '')
+            self.waiting = self._reason(result)
             interval = self.poll_interval
             if self.owner is not None:
                 interval = self.shared_interval
                 if result == 'foreign':
                     interval = BUSY_HOLD    # e.g. a dryer update from the screen
-                elif result == 'busy':
+                elif result in ('busy', 'noguard'):    # nothing was stopped
                     interval = 5.
                 elif self.failures:
                     interval = SILENT_BACKOFF
             next_poll = time.monotonic() + interval
+        self._close()
 
 
 class VdsSync:
@@ -691,8 +770,16 @@ class VdsSync:
         def done(reply):
             self.reactor.register_async_callback(
                 lambda e: completion.complete(reply))
-        self.link.request(line, done)
-        return completion.wait(self.reactor.monotonic() + 3.)
+        return self._wait(completion, self.link.request(line, done), 3.)
+
+    def _wait(self, completion, ticket, secs):
+        # A request the worker has not started in time is cancelled, so it
+        # never runs after an error was returned. One already started is
+        # waited for: it ends within a few seconds.
+        result = completion.wait(self.reactor.monotonic() + secs)
+        if result is None and not ticket.cancel():
+            result = completion.wait(self.reactor.monotonic() + STARTED_WAIT)
+        return result
 
     def _check_link(self, gcmd, need_status=True):
         if self.link.owner is not None and self._busy():
@@ -849,8 +936,8 @@ class VdsSync:
         def done(result):
             self.reactor.register_async_callback(
                 lambda e: completion.complete(result))
-        self.link.request_frozen(fn, done, self._check_screen)
-        reply = completion.wait(self.reactor.monotonic() + 5.)
+        ticket = self.link.request_frozen(fn, done, self._check_screen)
+        reply = self._wait(completion, ticket, 5.)
         if reply is None:
             return LINK_NOT_READY
         return reply[1]

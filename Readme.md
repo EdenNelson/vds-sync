@@ -77,12 +77,12 @@ Status for Fluidd / Mainsail / Home Assistant: `printer.vds_sync`, with `connect
 
 With the native screen on, the stock screen program (firmwareExe) keeps the dryer port open and polls the dryer about 9 times a second. RS-485 allows only one talker at a time, and the stock program offers no dryer API. So for each exchange, the plugin briefly freezes the stock program, talks to the dryer, and resumes it:
 
-- Each exchange pauses the screen, usually for under 1 s and at most about 1.5 s.
+- Each exchange pauses the screen, usually for under 1 s and at most about 2.5 s (when the stock program is slow to stop).
 - Status is read every 30 s (`shared_poll_interval`) and after each command.
 - **Nothing is frozen while the printer is printing or busy**, nor for 60 s after the toolhead was last busy, nor in the first 10 s after Klipper starts. Dryer commands and syncs are refused then, and auto sync waits until the printer is idle.
 - If the bus carries anything other than plain status replies when the plugin wants to talk (a command from the stock VDS tab, a dryer firmware update), the plugin writes nothing, gives the bytes back to the stock program and waits a minute. A command sent at that moment is refused with "stock screen is talking to the dryer, try again". If the dryer stops answering, the plugin waits 5 minutes before trying again.
 - The bytes the stock program was owed are returned to it before it resumes.
-- If Klipper is killed mid-exchange, a small watchdog process resumes the stock program at once.
+- If Klipper is killed mid-exchange, a small watchdog process resumes the stock program at once. If that watchdog cannot run, nothing is frozen and the dryer link pauses ("resume guard not running") until it can.
 - The stock VDS tab keeps working and shows what the plugin started.
 - A sync freezes the screen program for a moment and writes the chamber's material into it, at an address known for each supported build (any other build is refused), and into `device_config.conf`. None of the screen program's code is run. With the screen off, only `device_config.conf` is written; the screen reads it when it starts.
 
@@ -91,6 +91,7 @@ With the screen off (`DISPLAY_OFF`), or with a USB RS-485 adapter (`serial: /dev
 ## Things to know
 
 - The dryer has its own protections: over-temperature, sensor faults, the fan check and a watchdog. It keeps running when Klipper restarts (`RESTART`, `FIRMWARE_RESTART`) or loses the link, so use `VDS_STOP` to stop it. On a Klipper shutdown (an error or `M112`), the plugin stops both chambers if the link still works. `VDS_STOP` works in shutdown state too.
+- A command that gets no answer in time is reported as failed and is then never sent later: a `VDS_START` that returned an error does not start the dryer afterwards.
 - The temperature the dryer reports is a display value. It reads exactly the target when within ±2 °C, so do not use it as a safety check.
 - The dryer accepts only 45–85 °C and 60–2880 minutes. It ignores anything else silently, and the plugin rejects such values before sending them.
 - Don't splice another controller (for example an ESPHome board) into the dryer cable: the dryer's bus takes one controller.

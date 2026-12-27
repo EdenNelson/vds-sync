@@ -180,6 +180,41 @@ class LinkTest(unittest.TestCase):
             self.assertEqual(frame.count('M'), 1, frame)
             self.assertIn(frame.split()[0], vds_sync.ALLOWED)
 
+    def test_cancelled_request_is_never_sent(self):
+        self.wait_status(lambda s: True)
+        hold = threading.Event()
+        self.link.request_frozen(lambda pid: hold.wait(3.), lambda r: None)
+        done = []
+        ticket = self.link.request("M10 C0 L50 S60", done.append)
+        self.assertTrue(ticket.cancel())              # still queued
+        hold.set()
+        time.sleep(0.5)
+        self.assertEqual(done, [])
+        self.assertFalse(any(f.startswith('M10') for f in self.vds.received))
+        self.assertEqual(self.vds.ch[0]['state'], 0)
+
+    def test_stop_still_sends_a_queued_stop(self):
+        # klippy shutdown queues M11 C2; a restart right after must not drop it
+        self.wait_status(lambda s: True)
+        self.link.request_frozen(lambda pid: time.sleep(1.), lambda r: None)
+        self.link.request("M11 C2", lambda r: None)
+        self.link.stop()
+        self.assertIn("M11 C2", [f.strip() for f in self.vds.received])
+        self.assertFalse(self.link.thread.is_alive())
+
+    def test_started_request_cannot_be_cancelled(self):
+        self.wait_status(lambda s: True)
+        real, cancelled, box = self.vds._handle, [], []
+        def handle(text):
+            if text.startswith('M11'):                # on the wire already
+                cancelled.append(box[0].cancel())
+            return real(text)
+        self.vds._handle = handle
+        ev, out = threading.Event(), []
+        box.append(self.link.request("M11 C0", lambda r: (out.append(r), ev.set())))
+        self.assertTrue(ev.wait(3.))
+        self.assertEqual((cancelled, out), ([False], ["M11 ok."]))
+
     def test_silence_is_none(self):
         self.vds._handle = lambda text: None
         self.assertIsNone(self.call("M11 C0"))
@@ -204,6 +239,25 @@ class LinkTest(unittest.TestCase):
 
 
 
+class FakeGuard:
+    """Stands in for the resume guard process (no real kill -CONT)."""
+    def __init__(self):
+        self.alive = True
+        self.stdin = self
+    def poll(self):
+        return None if self.alive else 0
+    def close(self):
+        self.alive = False
+    def wait(self, timeout=None):
+        return 0
+
+
+def fake_guard(link):
+    def start(owner):
+        link.guard = FakeGuard()
+    return start
+
+
 class SharedLinkTest(unittest.TestCase):
     """Port shared with firmwareExe: freeze it around every exchange."""
     PID = 4242
@@ -216,9 +270,17 @@ class SharedLinkTest(unittest.TestCase):
                                      lambda: self.owner, shared_interval=0.3,
                                      may_freeze=lambda: self.freeze_ok)
         self.link.signal = self.fake_signal
-        self.link.wait_stopped = lambda pid: None
-        self.link._start_guard = lambda owner: None   # no real kill -CONT
+        self.link.wait_stopped = self.fake_wait_stopped
+        self.link._start_guard = fake_guard(self.link)
+        self.stopped_wait = None            # wait_stopped: None, or raise
         self.link.start()
+
+    def fake_wait_stopped(self, pid, timeout=1.):
+        # SIGSTOP must come first; firmwareExe is then waited for
+        self.assertEqual(self.signals[-1], (pid, vds_sync.signal.SIGSTOP))
+        self.waits = getattr(self, 'waits', 0) + 1
+        if self.stopped_wait:
+            raise self.stopped_wait
 
     def fake_signal(self, pid, sig):
         self.signals.append((pid, sig))
@@ -347,6 +409,57 @@ class SharedLinkTest(unittest.TestCase):
         self.assertIsNone(self.frozen(ran.append))    # dropped, not 'ran'
         self.assertEqual(ran, [])
 
+    def quiesce(self):
+        self.call("M11 C0")
+        self.freeze_ok = False              # no background poll in flight
+        time.sleep(0.5)
+        self.freeze_ok = True
+
+    def test_no_freeze_without_resume_guard(self):
+        self.quiesce()
+        self.link.guard.alive = False                 # the guard died...
+        self.link._start_guard = lambda owner: None   # ...and cannot restart
+        stops, frames = len(self.signals), len(self.vds.received)
+        ran = []
+        self.assertIsNone(self.call("M10 C0 L50 S60"))
+        self.assertEqual(self.frozen(ran.append), ('ran', vds_sync.NO_GUARD))
+        self.link.requests.put(False)                 # a background poll now
+        time.sleep(0.8)                               # refused too
+        self.assertEqual(len(self.signals), stops)    # never stopped
+        self.assertEqual(len(self.vds.received), frames)
+        self.assertEqual((ran, self.vds.ch[0]['state']), ([], 0))
+        self.assertIn('guard', self.link.waiting)
+        self.assertIsNone(self.status[-1])            # no status, link down
+        self.link._start_guard = fake_guard(self.link)    # guard back
+        self.assertEqual(self.call("M10 C0 L50 S60"), "M10 ok.")
+        self.assert_balanced()
+
+    def test_guard_dying_mid_exchange_writes_nothing(self):
+        # an exiting guard sends SIGCONT: firmwareExe may talk again
+        self.quiesce()
+        self.on_stop = lambda: setattr(self.link.guard, 'alive', False)
+        frames = len(self.vds.received)
+        self.assertIsNone(self.call("M10 C0 L50 S60"))
+        self.on_stop = None
+        self.assertEqual(len(self.vds.received), frames)
+        self.assertEqual(self.vds.ch[0]['state'], 0)
+        self.assertEqual(self.call("M10 C0 L50 S60"), "M10 ok.")  # new guard
+        self.assert_balanced()
+
+    def test_exchange_waits_until_firmware_exe_stopped(self):
+        self.quiesce()
+        self.waits = 0
+        self.assertEqual(self.call("M10 C0 L50 S60"), "M10 ok.")
+        self.assertGreaterEqual(self.waits, 1)        # checked in fake_wait_stopped
+        self.stopped_wait = OSError("stock screen did not stop")
+        frames = len(self.vds.received)
+        self.assertIsNone(self.call("M11 C0"))
+        self.assertEqual(len(self.vds.received), frames)   # nothing written
+        self.assertEqual(self.vds.ch[0]['state'], 2)
+        self.assertIn('did not stop', self.link.waiting)
+        self.stopped_wait = None
+        self.assert_balanced()                         # resumed anyway
+
     def test_switches_mode_when_firmware_exe_goes(self):
         self.call("M11 C0")
         self.owner = None                                   # DISPLAY_OFF
@@ -390,7 +503,7 @@ class Completion:
         self.result = result
         self.ev.set()
     def wait(self, waketime):
-        self.ev.wait(3.)
+        self.ev.wait(max(0., waketime - time.monotonic()))
         return self.result
 
 
@@ -694,6 +807,30 @@ class KlipperGlueTest(unittest.TestCase):
         self.mod.cmd_VDS_START(gcmd)                           # no exception
         self.assertEqual(self.vds.ch[1]['state'], 2)
 
+    def test_wait_keeps_waiting_for_a_started_request(self):
+        # begun by the worker just before the caller's timeout: real reply
+        ticket = vds_sync.Ticket()
+        self.assertTrue(ticket.begin())
+        completion = self.printer.reactor.completion()
+        threading.Timer(0.3, completion.complete, ("M14 ok.",)).start()
+        self.assertEqual(self.mod._wait(completion, ticket, 0.1), "M14 ok.")
+        queued = vds_sync.Ticket()                   # not begun: cancelled
+        self.assertIsNone(self.mod._wait(self.printer.reactor.completion(),
+                                         queued, 0.1))
+        self.assertFalse(queued.begin())
+
+    def test_start_that_timed_out_never_runs_later(self):
+        # VDS_START reports an error when the worker is held up longer than
+        # it waits; the queued M10 must then never reach the dryer
+        self.mod.link.request_frozen(lambda pid: time.sleep(3.5), lambda r: None)
+        with self.assertRaises(Gcmd.error) as cm:
+            self.mod.cmd_VDS_START(Gcmd(chamber='A', temp=50, time=60))
+        # M10 cancelled; the M14 after it may or may not get through
+        self.assertRegex(str(cm.exception), 'not confirmed|did not start')
+        time.sleep(1.)                               # the worker is free again
+        self.assertFalse(any(f.startswith('M10') for f in self.sent()))
+        self.assertEqual(self.vds.ch[0]['state'], 0)
+
     def test_shutdown_stops_running_chamber(self):
         self.mod.cmd_VDS_START(Gcmd(chamber='A', temp=50, time=60))
         self.printer.handlers['klippy:shutdown']()
@@ -712,7 +849,8 @@ class KlipperGlueTest(unittest.TestCase):
     def test_busy_printer_blocks_shared_port(self):
         link = self.mod.link                       # pretend firmwareExe shares
         link.signal = lambda pid, sig: None
-        link._start_guard = lambda owner: None
+        link.wait_stopped = lambda pid: None
+        link._start_guard = fake_guard(link)
         link.find_owner = lambda: 4242
         link.owner = 4242
         self.printer.handlers['idle_timeout:printing'](0.)
